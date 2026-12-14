@@ -34,3 +34,8 @@ both Pushover values, and set up Google login + the Access app. ACCESS_AUD read 
 and set in wrangler.jsonc; preview_urls false; deployed version 4b1bf2b8. Settings has "Check connections"
 (POST /api/check: Anthropic token count, Pushover validate, IBKR read; costs nothing). Next: owner signs in on
 the phone, runs Check connections + test alert, then a first small real scan during market hours.
+
+**2026-12-14 late:** owner signed in on the phone (Access policy had to be attached to the trade-pilot app) and
+added the app to the Home Screen. Pushover failed at first: the "Trade Pilot" Pushover application had never been
+created; owner created it and stored its token. Check connections: all green (Anthropic, Pushover, IBKR, Access).
+Next: first real scan on the next trading day after 9:45 ET — small budget, Low risk, Stocks/ETFs, Intraday.
