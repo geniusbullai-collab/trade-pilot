@@ -27,3 +27,10 @@ geniusbullai-collab/trade-pilot created by owner, code pushed (git core.sshComma
 **Why:** next chat must know the app is locked (fails closed) until ACCESS_AUD is set, and what is untested.
 **How to apply:** after AUD arrives, set ACCESS_AUD in wrangler.jsonc, deploy, have owner sign in on phone;
 then a first real scan watched together; first real order should be small. See [[trade-pilot-ibkr-facts]].
+
+**Setup finished 2026-12-14 (evening):** owner created the GitHub repo, stored the Anthropic key (the first one
+was pasted into the terminal by accident; owner was asked to replace it and delete the old one, not confirmed),
+both Pushover values, and set up Google login + the Access app. ACCESS_AUD read from the Access login redirect
+and set in wrangler.jsonc; preview_urls false; deployed version 4b1bf2b8. Settings has "Check connections"
+(POST /api/check: Anthropic token count, Pushover validate, IBKR read; costs nothing). Next: owner signs in on
+the phone, runs Check connections + test alert, then a first small real scan during market hours.
