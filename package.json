@@ -1,0 +1,25 @@
+{
+  "name": "trade-pilot",
+  "version": "0.1.0",
+  "description": "AI trade desk: scans the market, shortlists 5 trades, plans the pick, places IBKR orders on your go-ahead and watches the exit.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "lightweight-charts": "^5.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261211.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.173.1"
+  },
+  "private": true
+}

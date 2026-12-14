@@ -1,0 +1,23 @@
+{
+  // Trade Pilot: AI trade desk (Cloudflare Worker + one Durable Object). Secrets are set with `npx wrangler secret put`:
+  // ANTHROPIC_API_KEY, PUSHOVER_TOKEN, PUSHOVER_USER, IBKR_GATEWAY_URL, IBKR_GATEWAY_TOKEN, IBKR_ACCOUNT_ID.
+  "name": "trade-pilot",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
+  "durable_objects": { "bindings": [{ "name": "DESK", "class_name": "Desk" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Desk"] }],
+  "limits": { "cpu_ms": 300000 },
+  "observability": { "enabled": true },
+  "vars": {
+    "CLAUDE_MODEL": "claude-opus-5-5",
+    // "live" = the real IBKR account; "paper" = the paper login on the same gateway.
+    "IBKR_MODE": "live",
+    "APP_URL": "",
+    "ACCESS_TEAM_DOMAIN": "jolly-surf-c593.cloudflareaccess.com",
+    "ACCESS_AUD": "",
+    "ALLOWED_EMAIL": "geniusbull.ai@gmail.com"
+  }
+}

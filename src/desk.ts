@@ -1,0 +1,794 @@
+// The desk: one Durable Object that owns every trade, from "New trade" to closed. It runs the scan, keeps the plans,
+// checks live KPIs every minute while the market is open, asks the trader before every order, places the orders at
+// IBKR, and alerts the phone.
+
+import { DurableObject } from "cloudflare:workers";
+import { IbkrClient, IbkrError } from "./ibkr/client";
+import { Market, type Account, type Bar, type Quote } from "./ibkr/market";
+import { computeKpis, conditionMet, liveValues, type Kpis } from "./analysis/kpis";
+import { scanMarket } from "./analysis/screen";
+import { Analyst } from "./ai/analyst";
+import { attachOption, sizePlan, validUntil } from "./planner";
+import { bracketOrders, bracketSpec, closeOrderBody, stopOrderBody } from "./orders";
+import { makeNotifier } from "./notify";
+import { marketOpen, marketStatusText, nyClock } from "./market-hours";
+import { ACTIVE, RISK, type Ask, type Plan, type Trade, type TradeRequest } from "./types";
+
+export interface Env {
+  DESK: DurableObjectNamespace<Desk>;
+  ASSETS: Fetcher;
+  ANTHROPIC_API_KEY: string;
+  CLAUDE_MODEL?: string;
+  IBKR_GATEWAY_URL: string;
+  IBKR_GATEWAY_TOKEN: string;
+  IBKR_ACCOUNT_ID?: string;
+  IBKR_MODE?: string; // "live" | "paper"
+  PUSHOVER_TOKEN?: string;
+  PUSHOVER_USER?: string;
+  APP_URL?: string;
+  ACCESS_TEAM_DOMAIN: string;
+  ACCESS_AUD: string;
+  ALLOWED_EMAIL: string;
+}
+
+const MIN = 60_000;
+const REVIEW_EVERY = 30 * MIN;
+const ASK_TIMEOUT = 20 * MIN;
+const nowIso = () => new Date().toISOString();
+const r2 = (x: number) => Math.round(x * 100) / 100;
+
+export class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class Desk extends DurableObject<Env> {
+  private sql: SqlStorage;
+  private lock: Promise<unknown> = Promise.resolve();
+  private ibkr?: Market;
+  private dailyCache = new Map<string, { day: string; bars: Bar[] }>();
+  private accountCache?: { at: number; value: Account };
+  private scanning = new Set<string>();
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS trades (id TEXT PRIMARY KEY, created_at TEXT, status TEXT, json TEXT)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS conids (symbol TEXT PRIMARY KEY, conid INTEGER)");
+  }
+
+  // ---- plumbing --------------------------------------------------------------------------------------------------
+
+  private get paper() {
+    return (this.env.IBKR_MODE ?? "live") === "paper";
+  }
+
+  private market(): Market {
+    if (!this.env.IBKR_GATEWAY_URL || !this.env.IBKR_GATEWAY_TOKEN) throw new HttpError(503, "The IBKR gateway isn't configured (IBKR_GATEWAY_URL / IBKR_GATEWAY_TOKEN).");
+    if (!this.ibkr) {
+      const sql = this.sql;
+      this.ibkr = new Market(new IbkrClient({ url: this.env.IBKR_GATEWAY_URL, token: this.env.IBKR_GATEWAY_TOKEN, paper: this.paper, accountId: this.env.IBKR_ACCOUNT_ID }), {
+        async get(symbol) {
+          const row = sql.exec<{ conid: number }>("SELECT conid FROM conids WHERE symbol = ?", symbol).toArray()[0];
+          return row?.conid;
+        },
+        async set(symbol, conid) {
+          sql.exec("INSERT OR REPLACE INTO conids (symbol, conid) VALUES (?, ?)", symbol, conid);
+        },
+      });
+    }
+    return this.ibkr;
+  }
+
+  private kvGet<T>(k: string, fallback: T): T {
+    const row = this.sql.exec<{ v: string }>("SELECT v FROM kv WHERE k = ?", k).toArray()[0];
+    return row ? (JSON.parse(row.v) as T) : fallback;
+  }
+  private kvSet(k: string, v: unknown) {
+    this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", k, JSON.stringify(v));
+  }
+
+  private read(id: string): Trade | undefined {
+    const row = this.sql.exec<{ json: string }>("SELECT json FROM trades WHERE id = ?", id).toArray()[0];
+    return row ? (JSON.parse(row.json) as Trade) : undefined;
+  }
+  private write(t: Trade) {
+    this.sql.exec("INSERT OR REPLACE INTO trades (id, created_at, status, json) VALUES (?, ?, ?, ?)", t.id, t.createdAt, t.status, JSON.stringify(t));
+  }
+  private list(limit = 50): Trade[] {
+    return this.sql
+      .exec<{ json: string }>("SELECT json FROM trades ORDER BY created_at DESC LIMIT ?", limit)
+      .toArray()
+      .map((r) => JSON.parse(r.json) as Trade);
+  }
+  private active(): Trade[] {
+    const marks = ACTIVE.map(() => "?").join(",");
+    return this.sql
+      .exec<{ json: string }>(`SELECT json FROM trades WHERE status IN (${marks}) ORDER BY created_at`, ...ACTIVE)
+      .toArray()
+      .map((r) => JSON.parse(r.json) as Trade);
+  }
+
+  /** Every change to a trade goes through here: one at a time, on a fresh copy. */
+  private update(id: string, fn: (t: Trade) => void | Promise<void>): Promise<Trade> {
+    const run = this.lock.then(async () => {
+      const t = this.read(id);
+      if (!t) throw new HttpError(404, "No such trade.");
+      await fn(t);
+      this.write(t);
+      return t;
+    });
+    this.lock = run.catch(() => undefined);
+    return run;
+  }
+
+  private event(t: Trade, kind: Trade["events"][number]["kind"], text: string) {
+    t.events.push({ at: nowIso(), kind, text });
+    if (t.events.length > 200) t.events.splice(0, t.events.length - 200);
+  }
+
+  private async push(t: Trade | undefined, title: string, message: string, urgent = false) {
+    const url = this.env.APP_URL ? `${this.env.APP_URL.replace(/\/$/, "")}/${t ? `#/trade/${t.id}` : ""}` : undefined;
+    await makeNotifier({ ...this.env, APP_URL: url }).send(title, message, urgent);
+  }
+
+  private async scheduleSoon(ms = 1_000) {
+    const cur = await this.ctx.storage.getAlarm();
+    const at = Date.now() + ms;
+    if (!cur || cur > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  // ---- public API (called by the Worker) ---------------------------------------------------------------------------
+
+  async overview() {
+    let account: Account | undefined;
+    let ibkrError: string | undefined;
+    try {
+      account = await this.account();
+    } catch (e) {
+      ibkrError = (e as Error).message;
+    }
+    const trades = this.list(40).map((t) => this.summary(t));
+    return {
+      now: nowIso(),
+      market: marketStatusText(),
+      paper: this.paper,
+      account,
+      ibkrError,
+      killSwitch: this.kvGet("killSwitch", false),
+      pushConfigured: !!(this.env.PUSHOVER_TOKEN && this.env.PUSHOVER_USER),
+      aiConfigured: !!this.env.ANTHROPIC_API_KEY,
+      claudeSpentUsd: r2(this.kvGet("claudeSpent", 0)),
+      trades,
+    };
+  }
+
+  private summary(t: Trade) {
+    return {
+      id: t.id,
+      createdAt: t.createdAt,
+      status: t.status,
+      request: t.request,
+      symbol: t.plan?.symbol ?? (t.shortlist && t.pick !== undefined ? t.shortlist[t.pick]?.symbol : undefined),
+      direction: t.plan?.direction,
+      instrument: t.plan?.instrument,
+      price: t.live?.kpis.price,
+      entry: t.order?.fill ?? t.plan?.entry,
+      stop: t.order?.stop ?? t.plan?.stop,
+      target: t.order?.target ?? t.plan?.target,
+      pnl: t.pnl,
+      ask: t.ask?.type,
+      note: t.progress.note,
+      closedAt: t.closedAt,
+    };
+  }
+
+  private async account(force = false): Promise<Account> {
+    if (!force && this.accountCache && Date.now() - this.accountCache.at < 60_000) return this.accountCache.value;
+    const value = await this.market().account();
+    this.accountCache = { at: Date.now(), value };
+    return value;
+  }
+
+  getTrade(id: string): Trade {
+    const t = this.read(id);
+    if (!t) throw new HttpError(404, "No such trade.");
+    return t;
+  }
+
+  async newTrade(req: TradeRequest): Promise<Trade> {
+    if (!(req.budget >= 100)) throw new HttpError(400, "Budget must be at least US$100.");
+    if (!RISK[req.risk]) throw new HttpError(400, "Pick a risk level.");
+    if (!this.env.ANTHROPIC_API_KEY) throw new HttpError(503, "The AI key (ANTHROPIC_API_KEY) isn't set yet.");
+    if (this.active().some((t) => t.status === "scanning")) throw new HttpError(409, "A scan is already running.");
+    const t: Trade = {
+      id: crypto.randomUUID().slice(0, 8),
+      createdAt: nowIso(),
+      status: "scanning",
+      request: { budget: Math.round(req.budget), risk: req.risk, instruments: req.instruments ?? "stocks", horizon: req.horizon ?? "intraday" },
+      progress: { step: 0, steps: ["Market", "Scan", "Charts & KPIs", "AI research", "Shortlist & plan"], note: "Starting" },
+      aiNotes: [],
+      events: [],
+      cost: { claudeUsd: 0 },
+    };
+    this.event(t, "info", `New trade: budget US$${t.request.budget}, ${RISK[t.request.risk].label} risk, ${t.request.instruments}, ${t.request.horizon}.`);
+    this.write(t);
+    await this.scheduleSoon(100);
+    return t;
+  }
+
+  async settings(patch: { killSwitch?: boolean }) {
+    if (typeof patch.killSwitch === "boolean") this.kvSet("killSwitch", patch.killSwitch);
+    return { killSwitch: this.kvGet("killSwitch", false) };
+  }
+
+  async testPush() {
+    await this.push(undefined, "Trade Pilot", "Test alert: your phone alerts work.");
+    return { ok: true };
+  }
+
+  async chart(symbol: string, tf: string): Promise<Bar[]> {
+    const m = this.market();
+    if (tf === "1d") return m.bars(symbol, "6m", "1d");
+    if (tf === "15m") return m.bars(symbol, "5d", "15min");
+    return m.bars(symbol, "2d", "5min");
+  }
+
+  async action(id: string, body: { action: string; index?: number }): Promise<Trade> {
+    switch (body.action) {
+      case "approve":
+        return this.approve(id, body.index);
+      case "place":
+        return this.place(id);
+      case "skip":
+        return this.update(id, (t) => {
+          if (t.status !== "entry_ready") throw new HttpError(409, "Nothing is waiting for a go-ahead.");
+          t.status = "armed";
+          t.ask = undefined;
+          t.dismissedUntil = new Date(Date.now() + 10 * MIN).toISOString();
+          this.event(t, "info", "Entry skipped; watching again in 10 minutes.");
+        });
+      case "close":
+        return this.closePosition(id, "Closed on your confirmation.");
+      case "keep":
+        return this.update(id, (t) => {
+          if (t.status !== "exit_ready") throw new HttpError(409, "Nothing to keep.");
+          t.status = "open";
+          this.event(t, "info", `Kept the trade (${t.ask?.type === "move_stop" ? "stop not moved" : "not closed"}).`);
+          t.ask = undefined;
+          t.dismissedUntil = new Date(Date.now() + 30 * MIN).toISOString();
+        });
+      case "move_stop":
+        return this.moveStop(id);
+      case "cancel":
+        return this.cancelTrade(id);
+      default:
+        throw new HttpError(400, "Unknown action.");
+    }
+  }
+
+  /** Local development only: a proposed trade built from live prices with a made-up plan, to exercise the screens. */
+  async seedDemo(): Promise<Trade> {
+    const m = this.market();
+    const syms = ["AAPL", "MSFT", "XLU"];
+    const plans: Plan[] = [];
+    let market: Trade["market"];
+    for (const s of syms) {
+      const { k, spy } = await this.liveKpis(s);
+      market ??= { at: nowIso(), status: marketStatusText(), spy, sectors: [{ symbol: "XLU", name: "Utilities", changePct: 1.2 }, { symbol: "XLK", name: "Tech", changePct: -0.8 }], mood: "neutral", brief: "Demo brief: this plan is made up to test the screens.", headlines: ["Demo headline"] };
+      const a = k.atr1d;
+      plans.push(
+        sizePlan(
+          {
+            symbol: s, name: s, direction: "long", instrument: "stock", setup: "Demo: VWAP reclaim", score: 60 + plans.length * 5,
+            thesis: "Demo thesis.", market_fit: "Demo.", fundamentals: "Demo.", risks: ["Demo risk"],
+            entry: k.price, max_entry: k.price + 0.1 * a, stop: k.price - 0.5 * a, target: k.price + 1.2 * a, invalidation: k.price - 0.6 * a,
+            valid_minutes: 120, hold_days: 0,
+            entry_conditions: [
+              { kpi: "vwap_dist_pct", op: "above", value: 0, value2: null, label: "Price above VWAP" },
+              { kpi: "rsi14_5m", op: "between", value: 40, value2: 70, label: "5-min RSI 40-70" },
+              { kpi: "spy_change_pct", op: "above", value: -1, value2: null, label: "SPY not down more than 1%" },
+            ],
+            exit_signals: [{ kpi: "vwap_dist_pct", op: "below", value: -0.5, value2: null, label: "Price loses VWAP by 0.5%" }],
+          },
+          { budget: 2000, risk: "medium", instruments: "stocks", horizon: "intraday" },
+        ),
+      );
+    }
+    await m.releaseLines();
+    const t: Trade = {
+      id: "demo" + Math.floor(Math.random() * 1e4),
+      createdAt: nowIso(),
+      status: "proposed",
+      request: { budget: 2000, risk: "medium", instruments: "stocks", horizon: "intraday" },
+      progress: { step: 5, steps: ["Market", "Scan", "Charts & KPIs", "AI research", "Shortlist & plan"], note: "Demo" },
+      market,
+      shortlist: plans,
+      pick: 1,
+      pickReason: "Demo pick reason.",
+      aiNotes: [],
+      events: [],
+      cost: { claudeUsd: 0 },
+    };
+    this.write(t);
+    return t;
+  }
+
+  // ---- the scan ------------------------------------------------------------------------------------------------------
+
+  private async runScan(id: string) {
+    if (this.scanning.has(id)) return;
+    this.scanning.add(id);
+    const analyst = new Analyst(this.env);
+    const step = (n: number, note: string) =>
+      this.update(id, (t) => {
+        if (t.status !== "scanning") throw new HttpError(409, "cancelled");
+        t.progress.step = n;
+        t.progress.note = note;
+      }).then(() => undefined);
+    try {
+      const t0 = this.getTrade(id);
+      const req = t0.request;
+      const m = this.market();
+      await step(0, "Reading the market");
+      let stage = 0;
+      const scan = await scanMarket(m, req, (note) => step(stage++ < 1 ? 0 : 1, note));
+      await step(2, `Ranked ${scan.candidates.length} of ${scan.scanned} names by chart and KPIs`);
+      if (!scan.candidates.length) {
+        await this.update(id, (t) => {
+          t.status = "no_trade";
+          t.market = scan.market;
+          t.progress.note = "Nothing passed the filters for this risk level right now.";
+        });
+        return;
+      }
+      await step(3, "Claude is researching news, macro and fundamentals");
+      const research = await analyst.research(scan.market, scan.candidates).catch((e) => ({ brief: `Research unavailable: ${(e as Error).message}`, headlines: [] as string[], notes: {} as Record<string, string> }));
+      const market = { ...scan.market, brief: research.brief, headlines: research.headlines };
+      await this.update(id, (t) => {
+        t.market = market;
+        t.candidates = scan.candidates;
+      });
+      await step(4, "Claude is shortlisting the best 5 and writing the plans");
+      const out = await analyst.shortlist(req, market, scan.candidates, research.notes);
+      let plans = out.shortlist.slice(0, 5).map((raw) => sizePlan(raw, req));
+      let pick = Math.min(Math.max(0, Math.round(out.pick_index)), Math.max(0, plans.length - 1));
+      // The pick must pass every check; otherwise the next one that does.
+      if (plans[pick]?.problems.length) {
+        const ok = plans.findIndex((p) => !p.problems.length);
+        if (ok >= 0) pick = ok;
+      }
+      if (plans[pick]?.instrument === "option") {
+        const hold = req.horizon === "intraday" ? 0 : 3;
+        plans[pick] = await attachOption(m, plans[pick], req, hold).catch((e) => ({ ...plans[pick], problems: [...plans[pick].problems, `Option lookup failed: ${(e as Error).message}`] }));
+      }
+      await m.releaseLines();
+      const spent = analyst.spent;
+      this.kvSet("claudeSpent", this.kvGet("claudeSpent", 0) + spent);
+      const t = await this.update(id, (t) => {
+        if (t.status !== "scanning") return;
+        t.cost.claudeUsd = r2(spent);
+        t.shortlist = plans;
+        t.pick = pick;
+        t.pickReason = out.pick_reason;
+        const usable = plans.length > 0 && !plans[pick].problems.length && !out.no_trade;
+        t.status = usable ? "proposed" : "no_trade";
+        t.progress.step = 5;
+        t.progress.note = usable ? `Pick: ${plans[pick].symbol}` : out.no_trade ? out.no_trade_reason : "No idea passed the risk checks.";
+        this.event(t, "ai", usable ? `Shortlist ready. Pick ${plans[pick].symbol}: ${out.pick_reason}` : `No trade: ${t.progress.note}`);
+      });
+      if (t.status === "proposed") await this.push(t, `Trade idea: ${t.shortlist![t.pick!].symbol}`, `${t.shortlist![t.pick!].direction.toUpperCase()} ${t.shortlist![t.pick!].symbol}. Open the app to review the plan.`);
+      else if (t.status === "no_trade") await this.push(t, "No trade right now", t.progress.note);
+    } catch (e) {
+      if ((e as Error).message === "cancelled") return;
+      await this.update(id, (t) => {
+        if (t.status !== "scanning") return;
+        t.status = "failed";
+        t.error = (e as Error).message;
+        t.progress.note = `Scan failed: ${(e as Error).message}`;
+        this.event(t, "error", t.progress.note);
+      }).catch(() => undefined);
+    } finally {
+      this.scanning.delete(id);
+    }
+  }
+
+  // ---- approve / place / close -------------------------------------------------------------------------------------
+
+  private async approve(id: string, index?: number): Promise<Trade> {
+    const t0 = this.getTrade(id);
+    if (t0.status !== "proposed" && t0.status !== "no_trade") throw new HttpError(409, "This trade isn't waiting for approval.");
+    const i = index ?? t0.pick ?? 0;
+    let plan = t0.shortlist?.[i];
+    if (!plan) throw new HttpError(400, "No such plan.");
+    if (plan.instrument === "option" && !plan.option) {
+      plan = await attachOption(this.market(), plan, t0.request, t0.request.horizon === "intraday" ? 0 : 3);
+      await this.market().releaseLines();
+    }
+    if (plan.problems.length) throw new HttpError(400, `This plan can't be traded: ${plan.problems.join(" ")}`);
+    if (new Date(plan.validUntil).getTime() < Date.now()) {
+      plan = { ...plan, validUntil: validUntil(120) };
+    }
+    const fixed = plan;
+    const t = await this.update(id, (t) => {
+      t.plan = fixed;
+      t.pick = i;
+      t.status = "armed";
+      t.progress.note = "Watching for the entry conditions";
+      this.event(t, "info", `Plan approved: ${fixed.direction} ${fixed.quantity} ${fixed.instrument === "option" ? fixed.option?.label : fixed.symbol}. Watching for the entry.`);
+    });
+    await this.scheduleSoon(500);
+    return t;
+  }
+
+  private async place(id: string): Promise<Trade> {
+    if (this.kvGet("killSwitch", false)) throw new HttpError(423, "The kill switch is on: no new orders.");
+    if (!marketOpen()) throw new HttpError(409, "The market is closed; orders go in during regular hours only.");
+    const t0 = await this.update(id, (t) => {
+      if (t.status !== "entry_ready") throw new HttpError(409, "This trade isn't waiting for a go-ahead.");
+      t.status = "ordering";
+    });
+    const plan = t0.plan!;
+    const m = this.market();
+    try {
+      const q = await m.quote(plan.symbol);
+      const long = plan.direction === "long";
+      let limit: number;
+      let qty: number;
+      let conid = q.conid;
+      if (plan.instrument === "option" && plan.option) {
+        const [oq] = await m.optionQuotes([{ conid: plan.option.conid, expiry: plan.option.expiry, strike: plan.option.strike }], plan.symbol, plan.option.right);
+        const mid = oq.bid > 0 && oq.ask > 0 ? (oq.bid + oq.ask) / 2 : oq.last;
+        if (!(mid > 0)) throw new IbkrError("The option has no live price; not sending.");
+        limit = r2(Math.min(oq.ask || mid, plan.option.premium * 1.1));
+        const riskPer = (limit - plan.option.stopPremium) * 100;
+        const cap = (t0.request.budget * RISK[t0.request.risk].lossPctOfBudget) / 100;
+        qty = Math.max(0, Math.min(plan.quantity, Math.floor(cap / riskPer), Math.floor(t0.request.budget / (limit * 100))));
+        conid = plan.option.conid;
+      } else {
+        const px = long ? q.ask || q.last : q.bid || q.last;
+        if (long ? px > plan.maxEntry : px < plan.maxEntry) throw new IbkrError(`Price ${px} has run past the plan's limit ${plan.maxEntry}; not chasing.`);
+        if (long ? px <= plan.stop : px >= plan.stop) throw new IbkrError(`Price ${px} is already through the stop ${plan.stop}.`);
+        limit = r2(px);
+        const cap = (t0.request.budget * RISK[t0.request.risk].lossPctOfBudget) / 100;
+        qty = Math.max(0, Math.min(plan.quantity, Math.floor(cap / Math.abs(limit - plan.stop)), Math.floor(t0.request.budget / limit)));
+      }
+      if (qty < 1) throw new IbkrError("At today's price the budget and risk allow 0 shares/contracts.");
+      const cOID = `tp-${t0.id}-${Date.now().toString(36)}`;
+      const spec = bracketSpec(plan, q.conid, limit, qty, cOID);
+      const placed = await m.ib.placeOrders(bracketOrders(spec));
+      const byRef = (suffix: string) => placed.find((p) => p.cOID === `${cOID}${suffix}`)?.orderId;
+      const entryId = byRef("") ?? placed[0]?.orderId;
+      const stopId = byRef("-stop") ?? placed[1]?.orderId;
+      const targetId = byRef("-target") ?? placed[2]?.orderId;
+      const t = await this.update(id, (t) => {
+        t.status = "working";
+        t.ask = undefined;
+        t.order = { entryId, stopId, targetId, cOID, qty, conid, openSide: spec.openSide, isOption: plan.instrument === "option", limit, stop: spec.stop, target: spec.target };
+        t.progress.note = `Order working: ${spec.openSide} ${qty} @ ${limit}`;
+        this.event(t, "order", `Sent to IBKR: ${spec.openSide} ${qty} ${plan.instrument === "option" ? plan.option?.label : plan.symbol} limit ${limit}, stop ${spec.stop}, target ${spec.target} (orders ${entryId}/${stopId}/${targetId}).`);
+      });
+      await this.scheduleSoon(5_000);
+      return t;
+    } catch (e) {
+      const t = await this.update(id, (t) => {
+        t.status = "armed";
+        t.ask = undefined;
+        this.event(t, "error", `Order not sent: ${(e as Error).message}`);
+        t.progress.note = `Order not sent: ${(e as Error).message}`;
+      });
+      await this.push(t, "Order not sent", (e as Error).message, true);
+      throw new HttpError(502, (e as Error).message);
+    }
+  }
+
+  private async closePosition(id: string, reason: string): Promise<Trade> {
+    const t0 = await this.update(id, (t) => {
+      if (t.status !== "open" && t.status !== "exit_ready") throw new HttpError(409, "There's no open position on this trade.");
+      t.status = "closing";
+    });
+    const o = t0.order!;
+    const m = this.market();
+    try {
+      for (const oid of [o.stopId, o.targetId]) if (oid) await m.cancel(oid).catch(() => undefined);
+      let bid = 0;
+      if (o.isOption && t0.plan?.option) {
+        const [oq] = await m.optionQuotes([{ conid: o.conid, expiry: t0.plan.option.expiry, strike: t0.plan.option.strike }], t0.plan.symbol, t0.plan.option.right);
+        bid = oq.bid || oq.last;
+      }
+      const cOID = `${o.cOID}-close`;
+      const [placed] = await m.ib.placeOrders([closeOrderBody(o, o.isOption, bid, cOID)]);
+      const t = await this.update(id, (t) => {
+        t.order!.exitId = placed.orderId;
+        t.order!.exitReason = reason;
+        t.ask = undefined;
+        t.progress.note = "Closing order sent";
+        this.event(t, "order", `Close sent to IBKR (order ${placed.orderId}). ${reason}`);
+      });
+      await this.scheduleSoon(4_000);
+      return t;
+    } catch (e) {
+      const t = await this.update(id, (t) => {
+        t.status = "open";
+        this.event(t, "error", `Close failed: ${(e as Error).message}. The stop and target may have been cancelled; check IBKR.`);
+      });
+      await this.push(t, "CLOSE FAILED", `${t.plan?.symbol}: ${(e as Error).message}. Check IBKR now.`, true);
+      throw new HttpError(502, (e as Error).message);
+    }
+  }
+
+  private async moveStop(id: string): Promise<Trade> {
+    const t0 = this.getTrade(id);
+    if (t0.status !== "exit_ready" || t0.ask?.type !== "move_stop" || !t0.ask.newStop) throw new HttpError(409, "No stop move is waiting.");
+    const o = t0.order!;
+    if (!o.stopId) throw new HttpError(409, "No stop order on record.");
+    const newStop = t0.ask.newStop;
+    await this.market().ib.modifyOrder(o.stopId, stopOrderBody(o, newStop));
+    return this.update(id, (t) => {
+      this.event(t, "order", `Stop moved ${t.order!.stop} → ${newStop} at IBKR.`);
+      t.order!.stop = newStop;
+      t.status = "open";
+      t.ask = undefined;
+    });
+  }
+
+  private async cancelTrade(id: string): Promise<Trade> {
+    const t0 = this.getTrade(id);
+    if (t0.status === "open" || t0.status === "exit_ready" || t0.status === "closing") throw new HttpError(409, "The position is open: close it instead.");
+    if (t0.status === "working" && t0.order?.entryId) {
+      const m = this.market();
+      await m.cancel(t0.order.entryId);
+      const st = await m.orderState(t0.order.entryId).catch(() => undefined);
+      if (st && st.filledQty > 0) throw new HttpError(409, "The entry has (partly) filled: it's an open position now.");
+    }
+    return this.update(id, (t) => {
+      if (["closed", "cancelled", "expired"].includes(t.status)) return;
+      t.status = "cancelled";
+      t.ask = undefined;
+      t.progress.note = "Cancelled";
+      this.event(t, "info", "Trade cancelled.");
+    });
+  }
+
+  // ---- the minute-by-minute watch --------------------------------------------------------------------------------
+
+  async alarm() {
+    const trades = this.active();
+    const open = marketOpen();
+    for (const t of trades) {
+      try {
+        if (t.status === "scanning") {
+          if (!this.scanning.has(t.id)) this.ctx.waitUntil(this.runScan(t.id));
+          continue;
+        }
+        await this.watch(t, open);
+      } catch (e) {
+        await this.update(t.id, (x) => {
+          const msg = (e as Error).message;
+          if (x.events.at(-1)?.text !== `Check failed: ${msg}`) this.event(x, "error", `Check failed: ${msg}`);
+        }).catch(() => undefined);
+      }
+    }
+    const still = this.active();
+    if (still.length) {
+      const busy = still.some((t) => ["working", "closing", "ordering"].includes(t.status));
+      await this.ctx.storage.setAlarm(Date.now() + (open ? (busy ? 15_000 : MIN) : 10 * MIN));
+    }
+  }
+
+  private async liveKpis(symbol: string): Promise<{ k: Kpis; spy?: Kpis; q: Quote }> {
+    const m = this.market();
+    const day = nyClock().date;
+    const daily = async (s: string) => {
+      const hit = this.dailyCache.get(s);
+      if (hit && hit.day === day) return hit.bars;
+      const bars = await m.bars(s, "1y", "1d");
+      this.dailyCache.set(s, { day, bars });
+      return bars;
+    };
+    const quotes = await m.quotes(symbol === "SPY" ? ["SPY"] : [symbol, "SPY"]);
+    const q = quotes[symbol];
+    if (!q) throw new IbkrError(`No live price for ${symbol}.`);
+    const [d, five] = await Promise.all([daily(symbol), m.bars(symbol, "5d", "5min")]);
+    const k = computeKpis(symbol, d, five, q);
+    let spy: Kpis | undefined;
+    if (symbol === "SPY") spy = k;
+    else {
+      const [sd, sf] = await Promise.all([daily("SPY"), m.bars("SPY", "2d", "5min")]);
+      spy = computeKpis("SPY", sd, sf, quotes.SPY);
+    }
+    return { k, spy, q };
+  }
+
+  private async watch(t: Trade, open: boolean) {
+    const plan = t.plan;
+    if (!plan) return;
+    const m = this.market();
+
+    // Orders first: they can change state even after hours.
+    if (t.status === "working" && t.order?.entryId) {
+      const st = await m.orderState(t.order.entryId);
+      if (st.status === "filled" || (st.status === "partial" && st.filledQty > 0 && !open)) {
+        const tt = await this.update(t.id, (x) => {
+          x.status = "open";
+          x.order!.fill = st.avgPrice;
+          x.order!.qty = st.filledQty || x.order!.qty;
+          x.order!.filledAt = nowIso();
+          x.progress.note = `In the trade from ${st.avgPrice}`;
+          this.event(x, "order", `Filled: ${st.filledQty} @ ${st.avgPrice}. Stop ${x.order!.stop} and target ${x.order!.target} are live at IBKR.`);
+        });
+        await this.push(tt, `Filled: ${plan.symbol}`, `${tt.order!.openSide} ${tt.order!.qty} @ ${st.avgPrice}. Stop ${tt.order!.stop}, target ${tt.order!.target} placed at IBKR.`);
+        return;
+      }
+      if (st.status === "cancelled" || st.status === "rejected") {
+        const tt = await this.update(t.id, (x) => {
+          x.status = st.filledQty > 0 ? "open" : "expired";
+          if (st.filledQty > 0) {
+            x.order!.fill = st.avgPrice;
+            x.order!.qty = st.filledQty;
+          }
+          x.progress.note = st.filledQty > 0 ? "Partly filled" : `Entry order ${st.status}${st.text ? `: ${st.text}` : ""}`;
+          this.event(x, "order", x.progress.note);
+        });
+        await this.push(tt, `${plan.symbol}: entry ${st.status}`, tt.progress.note);
+      }
+      return;
+    }
+    if (t.status === "closing" && t.order?.exitId) {
+      const st = await m.orderState(t.order.exitId);
+      if (st.status === "filled") await this.finish(t.id, st.avgPrice, t.order.exitReason ?? "Closed");
+      else if (st.status === "cancelled" || st.status === "rejected") {
+        const tt = await this.update(t.id, (x) => {
+          x.status = "open";
+          this.event(x, "error", `The closing order was ${st.status}. The position is still open without IBKR stop/target. Close it again or check IBKR.`);
+        });
+        await this.push(tt, "CLOSE NOT FILLED", `${plan.symbol}: closing order ${st.status}. Position still open.`, true);
+      }
+      return;
+    }
+    if ((t.status === "open" || t.status === "exit_ready") && t.order) {
+      for (const [oid, why] of [
+        [t.order.stopId, "Stop hit"],
+        [t.order.targetId, "Target hit"],
+      ] as const) {
+        if (!oid) continue;
+        const st = await m.orderState(oid).catch(() => undefined);
+        if (st?.status === "filled") {
+          await this.finish(t.id, st.avgPrice, why);
+          return;
+        }
+      }
+    }
+
+    if (!open) return;
+
+    // Live KPIs against the plan.
+    const { k, spy, q } = await this.liveKpis(plan.symbol);
+    const values = liveValues(k, spy);
+    const met = plan.entryConditions.map((c) => conditionMet(c, values));
+    const exitMet = plan.exitSignals.map((c) => conditionMet(c, values));
+    let optionMark: number | undefined;
+    if (t.order?.isOption && plan.option && (t.status === "open" || t.status === "exit_ready")) {
+      const [oq] = await m.optionQuotes([{ conid: plan.option.conid, expiry: plan.option.expiry, strike: plan.option.strike }], plan.symbol, plan.option.right);
+      optionMark = oq.bid > 0 && oq.ask > 0 ? (oq.bid + oq.ask) / 2 : oq.last;
+    }
+    const long = plan.direction === "long";
+    const now = Date.now();
+    let pushMsg: [string, string, boolean] | undefined;
+
+    let review: Awaited<ReturnType<Analyst["review"]>> | undefined;
+    if (t.status === "open" && t.order?.fill && (!t.lastReviewAt || now - new Date(t.lastReviewAt).getTime() > REVIEW_EVERY) && this.env.ANTHROPIC_API_KEY) {
+      const a = new Analyst(this.env);
+      review = await a.review(plan, k, spy, t.order.fill, t.order.stop, Math.round((now - new Date(t.order.filledAt ?? now).getTime()) / MIN)).catch(() => undefined);
+      this.kvSet("claudeSpent", this.kvGet("claudeSpent", 0) + a.spent);
+    }
+
+    const tt = await this.update(t.id, (x) => {
+      x.live = { at: nowIso(), kpis: k, values, met, exitMet, bid: q.bid, ask: q.ask };
+      if (optionMark !== undefined) x.optionMark = optionMark;
+      const dismissed = x.dismissedUntil && new Date(x.dismissedUntil).getTime() > now;
+
+      if (x.status === "armed" || x.status === "entry_ready") {
+        if (long ? k.price <= plan.invalidation : k.price >= plan.invalidation) {
+          x.status = "expired";
+          x.ask = undefined;
+          x.progress.note = `Plan cancelled: price ${k.price} broke the invalidation level ${plan.invalidation}.`;
+          this.event(x, "alert", x.progress.note);
+          pushMsg = [`${plan.symbol}: plan cancelled`, x.progress.note, false];
+          return;
+        }
+        if (now > new Date(plan.validUntil).getTime()) {
+          x.status = "expired";
+          x.ask = undefined;
+          x.progress.note = "Plan expired: the entry conditions never lined up in time.";
+          this.event(x, "info", x.progress.note);
+          pushMsg = [`${plan.symbol}: plan expired`, x.progress.note, false];
+          return;
+        }
+        const allMet = met.every((v) => v === true);
+        const priceOk = long ? k.price <= plan.maxEntry && k.price > plan.stop : k.price >= plan.maxEntry && k.price < plan.stop;
+        if (x.status === "armed" && allMet && priceOk && !dismissed) {
+          x.status = "entry_ready";
+          x.ask = { type: "enter", reason: `All ${met.length} entry conditions are met at ${k.price}.`, since: nowIso() };
+          x.progress.note = "Entry conditions met: waiting for your go-ahead";
+          this.event(x, "alert", x.ask.reason);
+          pushMsg = [`GO? ${plan.direction.toUpperCase()} ${plan.symbol}`, `Entry conditions met at ${k.price}. Tap to confirm the order (${plan.quantity} ${plan.instrument === "option" ? "contracts" : "shares"}).`, true];
+        } else if (x.status === "entry_ready") {
+          const age = now - new Date(x.ask?.since ?? nowIso()).getTime();
+          if (!priceOk || age > ASK_TIMEOUT) {
+            x.status = "armed";
+            x.ask = undefined;
+            x.progress.note = !priceOk ? `Price ${k.price} moved out of the entry zone; watching again.` : "No go-ahead within 20 minutes; watching again.";
+            this.event(x, "info", x.progress.note);
+          }
+        }
+        return;
+      }
+
+      if ((x.status === "open" || x.status === "exit_ready") && x.order?.fill) {
+        const mark = x.order.isOption ? (optionMark ?? x.optionMark ?? x.order.fill) : k.price;
+        const sign = x.order.openSide === "BUY" ? 1 : -1;
+        x.pnl = r2(sign * (mark - x.order.fill) * x.order.qty * (x.order.isOption ? 100 : 1));
+        x.progress.note = `${x.pnl >= 0 ? "Up" : "Down"} US$${Math.abs(x.pnl)} (${k.price})`;
+        if (review) {
+          x.lastReviewAt = nowIso();
+          x.aiNotes.push({ at: nowIso(), text: `${review.action === "hold" ? "Hold" : review.action === "close" ? "Suggests closing" : `Suggests stop → ${review.new_stop}`}: ${review.note}` });
+          if (x.aiNotes.length > 50) x.aiNotes.shift();
+        }
+        if (x.status === "exit_ready") return;
+        const ask = (a: Ask, title: string) => {
+          x.status = "exit_ready";
+          x.ask = a;
+          this.event(x, "alert", a.reason);
+          pushMsg = [title, `${a.reason} Tap to decide.`, true];
+        };
+        if (now > new Date(plan.holdUntil).getTime()) return ask({ type: "close", reason: `Time stop reached (${new Date(plan.holdUntil).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" })} ET).`, since: nowIso() }, `CLOSE? ${plan.symbol}`);
+        if (dismissed) return;
+        const fired = plan.exitSignals.filter((_, i) => exitMet[i] === true);
+        if (fired.length) return ask({ type: "close", reason: `Exit signal: ${fired.map((c) => c.label).join("; ")}.`, since: nowIso() }, `CLOSE? ${plan.symbol}`);
+        if (review?.action === "close") return ask({ type: "close", reason: `Claude suggests closing: ${review.note}`, since: nowIso() }, `CLOSE? ${plan.symbol}`);
+        if (review?.action === "move_stop" && review.new_stop && !x.order.isOption) {
+          const ns = r2(review.new_stop);
+          const better = long ? ns > x.order.stop && ns < k.price - 0.1 * k.atr1d : ns < x.order.stop && ns > k.price + 0.1 * k.atr1d;
+          if (better) return ask({ type: "move_stop", newStop: ns, reason: `Claude suggests moving the stop ${x.order.stop} → ${ns}: ${review.note}`, since: nowIso() }, `Move stop? ${plan.symbol}`);
+        }
+      }
+    });
+    if (pushMsg) await this.push(tt, pushMsg[0], pushMsg[1], pushMsg[2]);
+    // Preview the entry order at IBKR so the go-ahead screen shows commission and margin.
+    if (tt.status === "entry_ready" && tt.ask?.type === "enter" && !tt.ask.preview && plan.instrument === "stock") {
+      const spec = bracketSpec(plan, q.conid, long ? q.ask || q.last : q.bid || q.last, plan.quantity, "preview");
+      const preview = await m.whatIf(bracketOrders(spec)[0]).catch(() => undefined);
+      if (preview) await this.update(t.id, (x) => {
+        if (x.ask?.type === "enter") x.ask.preview = preview;
+      });
+    }
+  }
+
+  private async finish(id: string, exitPrice: number, why: string) {
+    const t = await this.update(id, (x) => {
+      const o = x.order!;
+      const sign = o.openSide === "BUY" ? 1 : -1;
+      o.exitFill = exitPrice;
+      x.pnl = r2(sign * (exitPrice - (o.fill ?? exitPrice)) * o.qty * (o.isOption ? 100 : 1));
+      x.status = "closed";
+      x.closedAt = nowIso();
+      x.ask = undefined;
+      x.progress.note = `${why}: ${x.pnl >= 0 ? "+" : "-"}US$${Math.abs(x.pnl)}`;
+      this.event(x, "order", `${why} at ${exitPrice}. Result ${x.progress.note}.`);
+    });
+    // Whichever exit didn't fill is cancelled by IBKR as a bracket; cancel it ourselves too, to be sure.
+    const m = this.market();
+    for (const oid of [t.order?.stopId, t.order?.targetId]) {
+      if (!oid) continue;
+      const st = await m.orderState(oid).catch(() => undefined);
+      if (st && st.status === "working") await m.cancel(oid).catch(() => undefined);
+    }
+    await this.push(t, `${t.plan?.symbol} closed`, t.progress.note, true);
+  }
+}
