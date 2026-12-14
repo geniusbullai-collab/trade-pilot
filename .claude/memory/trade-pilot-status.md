@@ -21,8 +21,8 @@ NOT YET verified: a real Claude scan (no key yet), push alerts, the go-ahead →
 on paper only), option trades end to end.
 
 Pending from the owner (steps in docs/SETUP.md): Google OAuth client + Access app → AUD tag to Claude;
-ANTHROPIC_API_KEY, PUSHOVER_TOKEN, PUSHOVER_USER via pbpaste; an empty private GitHub repo
-geniusbullai-collab/trade-pilot (gh CLI not installed) so the code isn't only on this Mac.
+ANTHROPIC_API_KEY, PUSHOVER_TOKEN, PUSHOVER_USER via pbpaste. DONE 2026-12-14: private GitHub repo
+geniusbullai-collab/trade-pilot created by owner, code pushed (git core.sshCommand uses ~/.ssh/github_genius_bull).
 
 **Why:** next chat must know the app is locked (fails closed) until ACCESS_AUD is set, and what is untested.
 **How to apply:** after AUD arrives, set ACCESS_AUD in wrangler.jsonc, deploy, have owner sign in on phone;
