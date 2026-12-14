@@ -1,0 +1,2 @@
+- [Trade Pilot status](trade-pilot-status.md) — built + deployed 2026-12-14; waiting on Google sign-in (AUD), Anthropic key, Pushover token, GitHub repo
+- [IBKR facts verified](trade-pilot-ibkr-facts.md) — bracket format verified on paper, cOID matching, volume x100, snapshot fields

@@ -15,7 +15,7 @@
     "CLAUDE_MODEL": "claude-opus-5-5",
     // "live" = the real IBKR account; "paper" = the paper login on the same gateway.
     "IBKR_MODE": "live",
-    "APP_URL": "",
+    "APP_URL": "https://trade-pilot.genius-bull.workers.dev",
     "ACCESS_TEAM_DOMAIN": "jolly-surf-c593.cloudflareaccess.com",
     "ACCESS_AUD": "",
     "ALLOWED_EMAIL": "geniusbull.ai@gmail.com"
