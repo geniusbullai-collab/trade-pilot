@@ -235,9 +235,15 @@ export class Desk extends DurableObject<Env> {
       out.anthropic = `FAILED: ${(e as Error).message.slice(0, 160)}`;
     }
     try {
-      const res = await fetch("https://api.pushover.net/1/users/validate.json", { method: "POST", body: new URLSearchParams({ token: this.env.PUSHOVER_TOKEN ?? "", user: this.env.PUSHOVER_USER ?? "" }) });
-      const j = (await res.json()) as { status?: number; devices?: string[]; errors?: string[] };
-      out.pushover = j.status === 1 ? `ok (${j.devices?.length ?? 0} device(s))` : `FAILED: ${(j.errors ?? []).join("; ")}`;
+      const token = (this.env.PUSHOVER_TOKEN ?? "").trim();
+      const user = (this.env.PUSHOVER_USER ?? "").trim();
+      // Shape only (length, letters/digits), never the value itself.
+      const shape = (v: string) => `${v.length} chars${/^[A-Za-z0-9]{30}$/.test(v) ? "" : ", should be 30 letters/digits"}`;
+      const res = await fetch("https://api.pushover.net/1/users/validate.json", { method: "POST", body: new URLSearchParams({ token, user }) });
+      const j = (await res.json()) as { status?: number; devices?: string[]; errors?: string[]; token?: string; user?: string };
+      out.pushover = j.status === 1
+        ? `ok (${j.devices?.length ?? 0} device(s))`
+        : `FAILED: ${(j.errors ?? []).join("; ")} [app token ${shape(token)}${j.token ? " – REJECTED" : ""}; user key ${shape(user)}${j.user ? " – REJECTED" : ""}]`;
     } catch (e) {
       out.pushover = `FAILED: ${(e as Error).message}`;
     }

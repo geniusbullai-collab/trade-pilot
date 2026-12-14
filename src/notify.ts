@@ -6,13 +6,15 @@ export interface Notifier {
 }
 
 export function makeNotifier(env: { PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string; APP_URL?: string }): Notifier {
-  if (!env.PUSHOVER_TOKEN || !env.PUSHOVER_USER) return { configured: false, send: async () => false };
+  const token = env.PUSHOVER_TOKEN?.trim();
+  const user = env.PUSHOVER_USER?.trim();
+  if (!token || !user) return { configured: false, send: async () => false };
   return {
     configured: true,
     async send(title, message, urgent = false) {
       const body = new URLSearchParams({
-        token: env.PUSHOVER_TOKEN!,
-        user: env.PUSHOVER_USER!,
+        token,
+        user,
         title,
         message,
         priority: urgent ? "1" : "0",
