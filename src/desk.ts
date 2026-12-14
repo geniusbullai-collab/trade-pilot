@@ -3,6 +3,7 @@
 // IBKR, and alerts the phone.
 
 import { DurableObject } from "cloudflare:workers";
+import Anthropic from "@anthropic-ai/sdk";
 import { IbkrClient, IbkrError } from "./ibkr/client";
 import { Market, type Account, type Bar, type Quote } from "./ibkr/market";
 import { computeKpis, conditionMet, liveValues, type Kpis } from "./analysis/kpis";
@@ -29,6 +30,7 @@ export interface Env {
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;
   ALLOWED_EMAIL: string;
+  OPS_TOKEN?: string;
 }
 
 const MIN = 60_000;
@@ -220,6 +222,35 @@ export class Desk extends DurableObject<Env> {
     this.write(t);
     await this.scheduleSoon(100);
     return t;
+  }
+
+  /** Operator check: does each key work? Costs nothing (token count, Pushover user validation, IBKR read). */
+  async checkKeys() {
+    const out: Record<string, string> = {};
+    try {
+      const a = new Anthropic({ apiKey: this.env.ANTHROPIC_API_KEY });
+      const r = await a.messages.countTokens({ model: this.env.CLAUDE_MODEL || "claude-opus-5-5", messages: [{ role: "user", content: "ping" }] });
+      out.anthropic = `ok (${this.env.CLAUDE_MODEL}, ${r.input_tokens} tokens counted)`;
+    } catch (e) {
+      out.anthropic = `FAILED: ${(e as Error).message.slice(0, 160)}`;
+    }
+    try {
+      const res = await fetch("https://api.pushover.net/1/users/validate.json", { method: "POST", body: new URLSearchParams({ token: this.env.PUSHOVER_TOKEN ?? "", user: this.env.PUSHOVER_USER ?? "" }) });
+      const j = (await res.json()) as { status?: number; devices?: string[]; errors?: string[] };
+      out.pushover = j.status === 1 ? `ok (${j.devices?.length ?? 0} device(s))` : `FAILED: ${(j.errors ?? []).join("; ")}`;
+    } catch (e) {
+      out.pushover = `FAILED: ${(e as Error).message}`;
+    }
+    try {
+      const m = this.market();
+      const st = await m.ib.authStatus();
+      const acct = await m.account();
+      out.ibkr = st.authenticated ? `ok (${acct.paper ? "paper" : "real"} account ${acct.id.slice(0, 3)}…, net US$${Math.round(acct.netLiqUsd)})` : "gateway not logged in";
+    } catch (e) {
+      out.ibkr = `FAILED: ${(e as Error).message}`;
+    }
+    out.access = this.env.ACCESS_AUD ? "AUD set" : "AUD not set yet (app locked)";
+    return out;
   }
 
   async settings(patch: { killSwitch?: boolean }) {

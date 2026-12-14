@@ -195,6 +195,17 @@ function settingsCard(ov) {
     ),
     h("div", { class: "row small muted" }, h("span", {}, `Phone alerts: ${ov.pushConfigured ? "on" : "not set up"}`), h("span", {}, `AI spend so far: ${money(ov.claudeSpentUsd, 2)}`)),
     ov.pushConfigured ? h("button", { class: "btn ghost", style: "margin-top:8px;min-height:40px", onclick: async () => { await api("/api/test-push", { body: {} }); toast("Test alert sent"); } }, "Send a test alert") : null,
+    h("button", { class: "btn ghost", style: "min-height:40px", onclick: async (e) => {
+      const out = e.currentTarget.nextElementSibling;
+      out.textContent = "Checking…";
+      try {
+        const r = await api("/api/check", { body: {} });
+        out.replaceChildren(...Object.entries(r).map(([k, v]) => h("div", { class: /FAILED|not/.test(v) ? "red" : "green" }, `${/FAILED|not/.test(v) ? "✕" : "✓"} ${k}: ${v}`)));
+      } catch (err) {
+        out.textContent = err.message;
+      }
+    } }, "Check connections"),
+    h("div", { class: "small" }),
   );
 }
 

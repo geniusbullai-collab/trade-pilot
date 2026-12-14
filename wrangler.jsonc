@@ -6,6 +6,7 @@
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
+  "preview_urls": false,
   "assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
   "durable_objects": { "bindings": [{ "name": "DESK", "class_name": "Desk" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Desk"] }],
@@ -17,7 +18,7 @@
     "IBKR_MODE": "live",
     "APP_URL": "https://trade-pilot.genius-bull.workers.dev",
     "ACCESS_TEAM_DOMAIN": "jolly-surf-c593.cloudflareaccess.com",
-    "ACCESS_AUD": "",
+    "ACCESS_AUD": "555b88c6340227dfb5ec71331293e496944d7f7ec969eb3856b54cb231b04e1c",
     "ALLOWED_EMAIL": "geniusbull.ai@gmail.com"
   }
 }

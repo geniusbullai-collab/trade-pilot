@@ -12,6 +12,12 @@ export default {
     const url = new URL(req.url);
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
 
+    // Operator check for Claude (key health only, no trading), behind its own secret token.
+    if (url.pathname === "/api/ops/check") {
+      const tok = req.headers.get("X-Ops-Token") ?? "";
+      if (!env.OPS_TOKEN || tok.length !== env.OPS_TOKEN.length || tok !== env.OPS_TOKEN) return json({ error: "Not allowed." }, 403);
+      return json(await env.DESK.get(env.DESK.idFromName("desk")).checkKeys());
+    }
     const auth = await authenticate(req, env);
     if (!auth.ok) return json({ error: auth.why }, 401);
 
@@ -24,6 +30,7 @@ export default {
       if (url.pathname === "/api/overview" && req.method === "GET") return json(await desk.overview());
       if (url.pathname === "/api/settings" && req.method === "POST") return json(await desk.settings(await body()));
       if (url.pathname === "/api/test-push" && req.method === "POST") return json(await desk.testPush());
+      if (url.pathname === "/api/check" && req.method === "POST") return json(await desk.checkKeys());
       if (url.pathname === "/api/chart" && req.method === "GET") {
         const symbol = (url.searchParams.get("symbol") ?? "").toUpperCase();
         if (!/^[A-Z.]{1,6}$/.test(symbol)) return json({ error: "Bad symbol." }, 400);
