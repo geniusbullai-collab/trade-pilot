@@ -22,7 +22,9 @@ closing or moving the stop. Stop and target rest at IBKR, so they work without t
 
 Files: `src/desk.ts` (state machine, alarms), `src/analysis/*` (indicators, KPIs, scan), `src/ai/analyst.ts`
 (Claude: research, shortlist, review), `src/planner.ts` (sizing, option pick), `src/orders.ts` (IBKR bodies),
-`src/ibkr/*` (gateway client, market data, orders), `public/` (phone app, vanilla JS + lightweight-charts).
+`src/ibkr/*` (gateway client, market data, orders),
+`src/journal.ts` (Admin reports: P&L and costs by period), `src/learning.ts` (replays every idea after the close; lessons feed
+the next shortlist, never the loss limits), `public/` (phone app, vanilla JS + lightweight-charts).
 
 ## Workflow
 - `npm test` and `npm run typecheck` before committing; commit and push to GitHub after every change.

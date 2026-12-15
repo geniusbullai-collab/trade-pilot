@@ -53,7 +53,7 @@ NOT yet exercised: a paid scan on the new code, a go-ahead, a real order. The se
 Local run needs `ACCESS_AUD=""` in .dev.vars (set) to skip sign-in. Right after a deploy the Desk can run old code for
 a few seconds (RPC "does not implement"). Records can be read from the signed-in app in the browser pane.
 
-**Admin tab + learning loop (built 2026-12-15, NOT deployed until the open trade ends; check the live version):**
+**Admin tab + learning loop (built and DEPLOYED 2026-12-15, version 1caec5f0):**
 Admin (#/admin): journal, P&L and costs by day / week / month / YTD / custom (New York days; P&L on the closing day, costs
 on the day spent). `costs` table = every scan (failed ones too), review, learning run, IBKR commission
 (/iserver/account/trades, matched by order_ref "tp-<trade>-", only 7 days back, so it is synced after each close).
@@ -66,5 +66,5 @@ Fees and scan cost are large against small trades; raised with the owner.
 
 First REAL trade, 2026-12-15: short 8 NKE filled 33.565 (12:50 ET), stopped out 33.935 (about 15:05 ET), P&L -US$2.96 before
 commissions. Entry, bracket, stop fill and target cancellation all worked live at IBKR.
-Admin tab + learning: committed and pushed, deploy still pending as of 15:10 ET 2026-12-15.
-After deploying, check /api/report and /api/learning in the live app; the first AI lessons call is untested.
+Admin tab + learning deployed 2026-12-15 about 15:30 ET, after the owner confirmed the app was idle.
+Still to check: /api/report and /api/learning in the live app; the first AI lessons call is untested.
