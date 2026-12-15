@@ -90,9 +90,13 @@ async function route() {
   destroyChart();
   const hash = location.hash || "#/";
   const m = /^#\/trade\/([\w-]+)/.exec(hash);
+  const tab = hash === "#/admin" ? "admin" : "trade";
+  document.getElementById("tabs").hidden = hash === "#/new" || !!m;
+  document.querySelectorAll("#tabs a").forEach((a) => a.classList.toggle("on", a.dataset.tab === tab));
   try {
     if (hash === "#/new") await viewNew();
     else if (m) await viewTrade(m[1]);
+    else if (tab === "admin") await viewAdmin();
     else await viewHome();
   } catch (e) {
     show(h("div", { class: "card" }, h("h3", {}, "Something went wrong"), h("p", {}, e.message), h("button", { class: "btn", onclick: route }, "Try again")));
@@ -206,6 +210,165 @@ function settingsCard(ov) {
       }
     } }, "Check connections"),
     h("div", { class: "small" }),
+  );
+}
+
+// ---------- admin ----------
+const PERIODS = [["day", "Day"], ["week", "Week"], ["month", "Month"], ["ytd", "YTD"], ["custom", "Custom"]];
+const COST_LABEL = { ai_scan: "AI market scans", ai_review: "AI reviews of open trades", ai_learning: "AI learning reviews", commission: "IBKR commissions" };
+const RESULT_LABEL = { target: "would have hit its target", stop: "would have hit its stop", time: "ran to the time stop", cancelled: "cancelled before entry", not_triggered: "never triggered" };
+const dayLabel = (d) => new Date(`${d}T12:00:00Z`).toLocaleDateString("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
+const todayNY = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+const signed = (x) => (x > 0 ? "+" : "") + money(x, 2);
+const admin = { period: "day", from: "", to: "" }; // kept while moving between screens
+
+async function viewAdmin() {
+  const body = h("div", {});
+  let asked = 0;
+  const load = async () => {
+    const n = ++asked;
+    body.style.opacity = "0.5";
+    const q = new URLSearchParams({ period: admin.period, ...(admin.period === "custom" ? { from: admin.from, to: admin.to } : {}) });
+    try {
+      const r = await api(`/api/report?${q}`);
+      if (n === asked) body.replaceChildren(...adminReport(r));
+    } catch (e) {
+      if (n === asked) body.replaceChildren(h("div", { class: "banner red" }, e.message));
+    }
+    if (n === asked) body.style.opacity = "";
+  };
+  const bar = h("div", {});
+  const drawBar = () => {
+    const date = (key, label) => h("label", {}, h("span", { class: "small muted" }, label), h("input", { type: "date", value: admin[key], max: todayNY(), onchange: (e) => { admin[key] = e.target.value; if (admin.from && admin.to) load(); } }));
+    bar.replaceChildren(
+      h("div", { class: "periods" }, PERIODS.map(([k, label]) => h("button", { class: admin.period === k ? "on" : "", onclick: () => {
+        admin.period = k;
+        if (k === "custom" && !admin.from) admin.from = admin.to = todayNY();
+        drawBar();
+        load();
+      } }, label))),
+      admin.period === "custom" ? h("div", { class: "dates" }, date("from", "From"), date("to", "To")) : "",
+    );
+  };
+  drawBar();
+  const learnBox = h("div", {});
+  const drawLearning = async () => {
+    const l = await api("/api/learning");
+    learnBox.replaceChildren(learningCard(l, drawLearning));
+  };
+  show(bar, body, learnBox);
+  await Promise.all([load(), drawLearning().catch((e) => learnBox.replaceChildren(h("div", { class: "banner red" }, e.message)))]);
+  if (!state.overview) api("/api/overview").then((ov) => { state.overview = ov; setTopbar(ov); }).catch(() => {});
+}
+
+function adminReport(r) {
+  const stat = (k, v, cls = "") => h("div", { class: "stat" }, h("div", { class: "k" }, k), h("div", { class: "v " + cls }, v));
+  const span = r.from === r.to ? dayLabel(r.from) : `${dayLabel(r.from)} – ${dayLabel(r.to)}`;
+  const total = r.ai + r.commission;
+  return [
+    h("div", { class: "card" },
+      h("div", { class: "row" }, h("h3", {}, "Result after costs"), h("span", { class: "small muted" }, span)),
+      h("div", { class: "big " + signCls(r.net) }, signed(r.net)),
+      h("div", { class: "grid3", style: "margin-top:10px" }, stat("Trading P&L", signed(r.pnl), signCls(r.pnl)), stat("AI cost", money(r.ai, 2)), stat("Commissions", money(r.commission, 2))),
+      r.commissionError ? h("div", { class: "small amber", style: "margin-top:8px" }, `Commissions may be incomplete: ${r.commissionError}`) : null,
+    ),
+    r.byDay.length > 1 ? dailyCard(r.byDay) : null,
+    h("div", { class: "card" },
+      h("h3", {}, "Activity"),
+      h("div", { class: "grid3" }, stat("Scans", r.scans), stat("Plans approved", r.approved), stat("Orders sent", r.ordered)),
+      h("div", { class: "grid3", style: "margin-top:10px" }, stat("Closed trades", r.closed), stat("Win rate", r.winRate === null ? "—" : r.winRate + "%"), stat("Avg win / loss", r.closed ? `${money(r.avgWin ?? 0, 2)} / ${money(r.avgLoss ?? 0, 2)}` : "—")),
+    ),
+    h("div", { class: "card" },
+      h("div", { class: "row" }, h("h3", {}, "Costs"), h("b", { class: "num" }, money(total, 2))),
+      r.costs.map((c) => h("div", { class: "cost" }, h("div", { class: "row small" }, h("span", {}, `${COST_LABEL[c.kind]} (${c.count})`), h("b", { class: "num" }, money(c.usd, 2))), h("div", { class: "meter" }, h("i", { style: `width:${total ? (c.usd / total) * 100 : 0}%` })))),
+      r.costLines.length ? h("details", { style: "margin-top:10px" }, h("summary", {}, `Every charge (${r.costLines.length})`), h("ul", { class: "timeline" }, r.costLines.map((c) => h("li", { class: "charge" }, h("span", { class: "t" }, `${dateNY(c.at)} ${timeNY(c.at)}`), h("span", {}, c.detail), h("b", { class: "num" }, money(c.usd, 2)))))) : null,
+      h("div", { class: "small muted", style: "margin-top:10px" }, "AI cost is worked out from tokens at list price; your Anthropic invoice is the exact figure. Hosting and data subscriptions aren't included."),
+    ),
+    h("div", { class: "section-title" }, `Journal · ${r.journalTotal}`),
+    r.journal.length ? r.journal.map(journalRow) : h("div", { class: "empty" }, "No scans or trades in this period."),
+    r.journalTotal > r.journal.length ? h("div", { class: "small muted", style: "text-align:center" }, `Showing the latest ${r.journal.length}. Pick a shorter period to see the rest; the totals cover everything.`) : null,
+  ].flat().filter(Boolean);
+}
+
+/** Net result per day: one bar up or down from zero; tap or hover a day for its numbers. */
+function dailyCard(days) {
+  const W = 340, H = 130, pad = 6;
+  const hi = Math.max(0, ...days.map((d) => d.net)), lo = Math.min(0, ...days.map((d) => d.net));
+  const y = (v) => pad + ((hi - v) / (hi - lo || 1)) * (H - 2 * pad);
+  const slot = W / days.length, bw = Math.min(24, Math.max(1, slot - 2));
+  const info = h("div", { class: "small num", style: "min-height:40px" });
+  const pick = (i) => {
+    const d = days[i];
+    info.replaceChildren(h("b", {}, `${dayLabel(d.date)}: ${signed(d.net)}`), h("div", { class: "muted" }, `P&L ${signed(d.pnl)} · AI ${money(d.ai, 2)} · commissions ${money(d.commission, 2)}`));
+    bars.forEach((b, j) => b.setAttribute("opacity", j === i ? 1 : 0.5));
+  };
+  const bars = days.map((d, i) => {
+    const x = i * slot + (slot - bw) / 2, z = y(0), e = y(d.net), len = Math.abs(e - z), r = Math.min(4, bw / 2, len), s = d.net >= 0 ? -1 : 1;
+    return svg("path", { d: `M${x},${z}V${z + s * (len - r)}Q${x},${z + s * len} ${x + r},${z + s * len}H${x + bw - r}Q${x + bw},${z + s * len} ${x + bw},${z + s * (len - r)}V${z}Z`, fill: d.net >= 0 ? "var(--green)" : "var(--red)" });
+  });
+  const hits = days.map((d, i) => {
+    const hit = svg("rect", { x: i * slot, y: 0, width: slot, height: H, fill: "transparent" });
+    hit.addEventListener("pointerenter", () => pick(i));
+    hit.addEventListener("click", () => pick(i));
+    return hit;
+  });
+  const plot = svg("svg", { viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": `Result after costs per day, from ${money(lo, 2)} to ${money(hi, 2)}` }, svg("line", { x1: 0, x2: W, y1: y(0), y2: y(0), stroke: "var(--line)" }), ...bars, ...hits);
+  pick(days.length - 1);
+  return h("div", { class: "card" }, h("h3", {}, "After costs, by day"), info, plot,
+    h("div", { class: "row small muted" }, h("span", {}, dayLabel(days[0].date)), h("span", {}, dayLabel(days[days.length - 1].date))),
+    h("details", { style: "margin-top:8px" }, h("summary", {}, "Show as a table"), h("table", { class: "tbl" }, h("tr", {}, ["Day", "P&L", "AI", "Fees", "Net"].map((x) => h("th", {}, x))), days.slice().reverse().map((d) => h("tr", {}, h("td", {}, dayLabel(d.date)), h("td", {}, signed(d.pnl)), h("td", {}, money(d.ai, 2)), h("td", {}, money(d.commission, 2)), h("td", {}, h("b", {}, signed(d.net))))))));
+}
+
+function journalRow(t) {
+  const q = t.request;
+  return h("details", { class: "journal" },
+    h("summary", {},
+      h("div", { class: "row" }, h("span", { class: "title" }, t.symbol || "Scan", " ", t.direction ? h("span", { class: "badge " + t.direction }, t.direction) : null), h("span", { style: "display:flex;gap:8px;align-items:center" }, t.status === "closed" ? h("b", { class: "num " + signCls(t.pnl) }, signed(t.pnl)) : null, statusPill(t.status))),
+      h("div", { class: "small muted" }, `${dateNY(t.createdAt)} ${timeNY(t.createdAt)} · ${money(q.budget)} · ${q.risk} risk · cost ${money(t.ai + t.commission, 2)}`),
+    ),
+    h("div", { class: "text-block small" },
+      t.setup ? [h("div", { class: "k" }, t.approved ? "Setup" : "Best idea"), h("p", {}, t.setup)] : null,
+      t.fill ? [h("div", { class: "k" }, "Fills"), h("p", {}, `${t.quantity} at ${px(t.fill)}${t.exitFill ? `, out at ${px(t.exitFill)}` : ""}`)] : null,
+      t.pickReason ? [h("div", { class: "k" }, "Why"), h("p", {}, t.pickReason)] : null,
+      t.replays.length ? [h("div", { class: "k" }, "What the ideas would have done"), t.replays.map((o) => h("p", {}, h("b", {}, o.symbol), o.picked ? " (pick) " : " ", RESULT_LABEL[o.result], o.netR === null ? "" : `, ${o.netR > 0 ? "+" : ""}${o.netR}R after fees`))] : null,
+      t.aiNotes.length ? [h("div", { class: "k" }, "AI notes"), t.aiNotes.map((n) => h("p", {}, `${timeNY(n.at)} ${n.text}`))] : null,
+      h("div", { class: "k" }, "Log"),
+      h("ul", { class: "timeline" }, t.events.map((e) => h("li", {}, h("span", { class: "t" }, timeNY(e.at)), h("span", { class: e.kind }, e.text)))),
+      h("a", { class: "btn ghost", style: "min-height:40px;margin-top:8px", href: `#/trade/${t.id}` }, "Open this trade"),
+    ),
+  );
+}
+
+function learningCard(l, redraw) {
+  const rec = l.record, v = l.review;
+  const strength = { "too early": "Too early to trust", early: "Early signs only", useful: "Enough to be useful" }[l.evidence];
+  const line = (g) => h("tr", {}, h("td", {}, g.label), h("td", {}, g.n), h("td", {}, `${Math.round((g.wins / g.n) * 100)}%`), h("td", { class: signCls(g.avgR) }, `${g.avgR > 0 ? "+" : ""}${g.avgR}R`));
+  return h("div", { class: "card", style: "margin-top:18px" },
+    h("div", { class: "row" }, h("h3", {}, "Learning"), h("button", { class: "switch go" + (l.on ? " on" : ""), "aria-label": "Use past results in new scans", onclick: async () => {
+      await api("/api/settings", { body: { learningOn: !l.on } }).then(redraw).catch((e) => toast(e.message, true));
+    } }, h("i"))),
+    h("div", { class: "small muted" }, l.on ? "After each close the app replays every idea, including those you skipped, and the AI updates its lessons. New scans use them." : "Off: new scans don't use past results."),
+    l.error ? h("div", { class: "banner red", style: "margin-top:10px" }, `The last review failed: ${l.error}`) : null,
+    rec.all.n
+      ? [h("div", { class: "grid3", style: "margin-top:12px" }, [["Independent cases", rec.all.n, ""], ["Won", Math.round((rec.all.wins / rec.all.n) * 100) + "%", ""], ["Average", `${rec.all.avgR > 0 ? "+" : ""}${rec.all.avgR}R`, signCls(rec.all.avgR)]].map(([k, x, c]) => h("div", { class: "stat" }, h("div", { class: "k" }, k), h("div", { class: "v " + c }, x)))),
+        h("div", { class: "small amber", style: "margin-top:6px" }, `${strength}. These are replays, not real trades. 1R is the planned risk; results are after fees.`)]
+      : h("div", { class: "small", style: "margin-top:10px" }, rec.ideas ? `${rec.ideas} ideas checked; none would have been entered, so there is no win rate yet.` : `No results yet. Next review: ${dateNY(l.next)}, ${timeNY(l.next)} ET.`),
+    v ? h("div", { class: "text-block small" }, h("div", { class: "k" }, `Last review · ${dateNY(v.at)}`), h("p", {}, v.summary),
+      v.lessons.length ? [h("div", { class: "k" }, "Lessons now in use"), v.lessons.map((x) => h("p", {}, h("b", {}, x.text), " ", h("span", { class: "muted" }, x.why)))] : null,
+      v.suggestions.length ? [h("div", { class: "k" }, "Suggestions for you"), v.suggestions.map((x) => h("p", {}, x))] : null) : null,
+    rec.groups.length ? h("details", { style: "margin-top:10px" }, h("summary", {}, "Results by type"), h("table", { class: "tbl" }, h("tr", {}, ["", "Cases", "Won", "Avg"].map((x) => h("th", {}, x))), rec.groups.map(line))) : null,
+    h("button", { class: "btn ghost", style: "min-height:40px;margin-top:10px", onclick: async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      b.textContent = "Reviewing… (up to 2 minutes)";
+      try {
+        const r = await api("/api/learning", { body: {} });
+        toast(r.decided ? `${r.decided} new results reviewed` : "No new results to review");
+      } catch (err) {
+        toast(err.message, true);
+      }
+      redraw().catch(() => {});
+    } }, "Review results now"),
   );
 }
 

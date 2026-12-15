@@ -192,3 +192,26 @@ details summary::-webkit-details-marker { display: none; }
 .switch.on { background: rgba(239, 68, 68, 0.35); }
 .switch.on i { left: 23px; background: white; }
 .empty { text-align: center; color: var(--muted); padding: 22px 10px; font-size: 14px; }
+
+/* tabs and admin */
+[hidden] { display: none !important; }
+.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; max-width: 616px; margin: 10px auto 0; width: calc(100% - 24px); padding: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+.tabs a { text-align: center; padding: 9px; border-radius: 10px; font-weight: 700; color: var(--muted); }
+.tabs a.on { background: var(--line); color: var(--text); }
+.periods { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 12px; }
+.periods button { min-height: 44px; border-radius: 12px; background: var(--card2); border: 1px solid var(--line); font-size: 14px; font-weight: 700; color: var(--muted); }
+.periods button.on { border-color: var(--blue); background: rgba(59, 130, 246, 0.14); color: var(--text); }
+.dates { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+.dates input { display: block; width: 100%; min-width: 0; min-height: 44px; font-size: 16px; padding: 8px 10px; border-radius: 12px; background: var(--card2); border: 1px solid var(--line); color: var(--text); }
+.cost { margin: 10px 0; }
+.meter { height: 6px; border-radius: 4px; background: var(--card2); margin-top: 5px; overflow: hidden; }
+.meter i { display: block; height: 100%; border-radius: 4px; background: var(--blue); }
+.timeline li.charge { grid-template-columns: 104px 1fr auto; }
+.journal { background: var(--card); border: 1px solid var(--line); border-radius: 14px; margin-bottom: 8px; padding: 12px 14px; }
+.journal summary { color: var(--text); font-weight: 400; font-size: 15px; }
+.journal .title { font-weight: 700; }
+.tbl { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.tbl th, .tbl td { text-align: right; padding: 6px 4px; border-bottom: 1px solid var(--line); }
+.tbl th { color: var(--muted); font-weight: 600; }
+.tbl th:first-child, .tbl td:first-child { text-align: left; }
+.switch.go.on { background: rgba(34, 197, 94, 0.45); }

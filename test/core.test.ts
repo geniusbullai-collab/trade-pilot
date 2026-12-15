@@ -6,6 +6,8 @@ import { num } from "../src/ibkr/market";
 import { holdUntil, nyEpoch, requestWarnings, sizePlan, staleReason, tradingDays, validUntil, widenMaxEntry } from "../src/planner";
 import { bracketOrders, bracketSpec, closeOrderBody } from "../src/orders";
 import { marketOpen, nyClock } from "../src/market-hours";
+import { addDays, periodDays, periodInstants, summarize, type CostRow, type TradeRow } from "../src/journal";
+import { replayPlan, trackRecord, trackRecordText, type Outcome } from "../src/learning";
 import type { RawPlan } from "../src/ai/analyst";
 import type { Bar } from "../src/ibkr/market";
 
@@ -106,11 +108,11 @@ describe("plan sizing", () => {
     // medium: 4% of $2,000 = $80 max loss; worst risk per share 100.5 - 98 = 2.5 -> 32 shares; budget allows 19.
     const p = sizePlan(raw(), { budget: 2000, risk: "medium", instruments: "stocks", horizon: "intraday" });
     expect(p.quantity).toBe(19);
-    expect(p.rr).toBe(2.5);
+    expect(p.rr).toBe(1.8); // shown at the worst allowed fill, 100.5
     expect(p.problems).toEqual([]);
     const big = sizePlan(raw(), { budget: 20000, risk: "medium", instruments: "stocks", horizon: "intraday" });
     expect(big.quantity).toBe(199);
-    expect(big.maxLoss).toBe(398);
+    expect(big.maxLoss).toBe(497.5);
   });
   it("refuses wrong sides, poor reward:risk and shorts at low risk", () => {
     expect(sizePlan(raw({ stop: 101 }), { budget: 2000, risk: "medium", instruments: "stocks", horizon: "intraday" }).problems.length).toBeGreaterThan(0);
@@ -155,6 +157,62 @@ describe("fixes from the 2026-12-15 session", () => {
     expect(p.problems).toEqual([]);
     expect(requestWarnings({ ...req, instruments: "options", risk: "medium" })[0]).toMatch(/US\$12.*0\.22.*US\$1400/);
     expect(requestWarnings({ ...req, budget: 2000, instruments: "options", risk: "medium" })).toEqual([]);
+  });
+});
+
+describe("journal and costs", () => {
+  const tue = new Date("2026-12-15T18:00:00Z").getTime();
+  it("turns periods into New York days", () => {
+    expect(periodDays("day", "", "", tue)).toEqual({ from: "2026-12-15", to: "2026-12-15" });
+    expect(periodDays("week", "", "", tue)).toEqual({ from: "2026-12-14", to: "2026-12-15" });
+    expect(periodDays("week", "", "", new Date("2026-12-20T18:00:00Z").getTime()).from).toBe("2026-12-14"); // Sunday
+    expect(periodDays("month", "", "", tue).from).toBe("2026-12-01");
+    expect(periodDays("ytd", "", "", tue).from).toBe("2026-01-01");
+    expect(periodDays("day", "", "", new Date("2026-12-16T03:00:00Z").getTime()).from).toBe("2026-12-15"); // 10 pm ET
+    expect(() => periodDays("custom", "2026-12-15", "2026-12-01", tue)).toThrow(/before/);
+    expect(() => periodDays("custom", "2026-02-31", "2026-12-01", tue)).toThrow(/Pick/);
+    expect(addDays("2026-12-31", 1)).toBe("2027-01-01");
+    expect(periodInstants({ from: "2026-03-08", to: "2026-03-08" })).toEqual({ start: "2026-03-08T05:00:00.000Z", end: "2026-03-09T04:00:00.000Z" }); // 23-hour day
+  });
+  it("books P&L on the day a trade closed and costs on the day they were spent", () => {
+    const t = (o: Partial<TradeRow>): TradeRow => ({ id: "a", createdAt: "2026-12-14T15:00:00.000Z", status: "closed", closedAt: "2026-12-15T15:00:00.000Z", pnl: 5, approved: true, ordered: true, ...o });
+    const c = (o: Partial<CostRow>): CostRow => ({ at: "2026-12-14T15:00:00.000Z", kind: "ai_scan", tradeId: "a", usd: 0.7, detail: "", ...o });
+    const trades = [t({}), t({ id: "b", createdAt: "2026-12-15T15:00:00.000Z", pnl: -3 }), t({ id: "c", createdAt: "2026-12-15T16:00:00.000Z", status: "no_trade", closedAt: null, pnl: null, approved: false, ordered: false })];
+    const costs = [c({}), c({ at: "2026-12-15T15:00:00.000Z", usd: 0.8 }), c({ at: "2026-12-15T15:01:00.000Z", kind: "commission", usd: 2 })];
+    expect(summarize(trades, costs, { from: "2026-12-15", to: "2026-12-15" })).toMatchObject({ scans: 2, noTrade: 1, closed: 2, wins: 1, winRate: 50, pnl: 2, ai: 0.8, commission: 2, net: -0.8 });
+    const week = summarize(trades, costs, { from: "2026-12-14", to: "2026-12-15" });
+    expect(week).toMatchObject({ scans: 3, ai: 1.5, net: -1.5 });
+    expect(week.byDay).toEqual([{ date: "2026-12-14", pnl: 0, ai: 0.7, commission: 0, net: -0.7 }, { date: "2026-12-15", pnl: 2, ai: 0.8, commission: 2, net: -0.8 }]);
+  });
+});
+
+describe("learning", () => {
+  const T0 = new Date("2026-12-14T15:00:00Z").getTime(); // 10:00 ET
+  const five = (cs: [number, number, number][]) => cs.map(([hi, lo, c], i): Bar => ({ t: T0 + i * 300_000, o: c, h: hi, l: lo, c, v: 100 }));
+  const daily = Array.from({ length: 5 }, (_, i) => bar(new Date(`2026-12-0${i + 4}T14:30:00Z`).getTime(), 100));
+  const req = { budget: 2000, risk: "medium" as const, instruments: "stocks" as const, horizon: "intraday" as const };
+  const plan = sizePlan(raw({ entry: 100, max_entry: 100.5, stop: 98, target: 105, invalidation: 97.5, entry_conditions: [{ kpi: "price", op: "above", value: 100, value2: null, label: "" }] }), req, T0);
+  const run = (cs: [number, number, number][], now = T0 + 86_400_000) => replayPlan(plan, T0, daily, five(cs), daily, five(cs), now);
+  it("replays target, stop, cancel and no entry", () => {
+    expect(run([[100, 99, 99.5], [100.4, 99.6, 100.2], [105.2, 100, 105]])).toMatchObject({ result: "target", entry: 100.2, r: 2.4 });
+    expect(run([[100.4, 99.6, 100.2], [105.2, 97.9, 100]])).toMatchObject({ result: "stop", r: -1.1 }); // both touched: the stop counts
+    expect(run([[99.8, 97.4, 99]])).toEqual({ result: "cancelled", r: null, netR: null });
+    expect(run([[99.8, 99, 99.5]])).toMatchObject({ result: "not_triggered" });
+  });
+  it("leaves undecided ideas open and takes fees off small positions", () => {
+    expect(run([[100.4, 99.6, 100.2], [101, 100, 100.6]], T0 + 600_000)).toBeUndefined();
+    expect(run([[99.8, 99, 99.5]], T0 + 300_000)).toBeUndefined();
+    const one = { ...plan, quantity: 1 };
+    const res = replayPlan(one, T0, daily, five([[100.4, 99.6, 100.2], [105.2, 100, 105]]), daily, five([[100.4, 99.6, 100.2], [105.2, 100, 105]]), T0 + 86_400_000)!;
+    expect(res.r! - res.netR!).toBeCloseTo(1, 5); // US$2 of fees on US$2 of risk
+  });
+  it("counts rescans of one stock on one day once, and calls small samples what they are", () => {
+    const o = (x: Partial<Outcome>): Outcome => ({ result: "stop", r: -1, netR: -1, tradeId: "a", idx: 0, day: "2026-12-14", symbol: "DIS", direction: "long", instrument: "stock", setup: "", score: 60, mood: "risk-off", risk: "low", horizon: "intraday", picked: true, noTrade: false, approved: false, ...x });
+    const rec = trackRecord([o({}), o({ tradeId: "b" }), o({ symbol: "AMZN", result: "target", r: 2, netR: 2, picked: false }), o({ symbol: "V", result: "cancelled", r: null, netR: null })]);
+    expect(rec.ideas).toBe(4);
+    expect(rec.all).toMatchObject({ n: 2, wins: 1, avgR: 0.5 });
+    expect(trackRecordText(rec, [])).toMatch(/2 cases, 1 won, average 0.5R after fees \(too early\)/);
+    expect(trackRecordText(trackRecord([]), [])).toBe("");
   });
 });
 

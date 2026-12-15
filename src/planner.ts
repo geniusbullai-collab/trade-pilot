@@ -128,9 +128,10 @@ export function sizePlan(raw: RawPlan, req: TradeRequest, now = Date.now(), atr 
     exitSignals: raw.exit_signals,
     quantity,
     cost: r2(quantity * entry),
-    maxLoss: r2(quantity * Math.abs(entry - stop)),
-    potentialProfit: r2(quantity * rewardPer),
-    rr: r2(rr),
+    // What the trader sees is the worst case: filled at the furthest price the order may pay.
+    maxLoss: r2(quantity * riskPer),
+    potentialProfit: r2(quantity * Math.abs(target - maxEntry)),
+    rr: r2(riskPer > 0 ? Math.abs(target - maxEntry) / riskPer : 0),
     problems,
   };
 }

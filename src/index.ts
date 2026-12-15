@@ -3,6 +3,8 @@
 import { authenticate } from "./access";
 import { Desk, HttpError, type Env } from "./desk";
 
+import type { Period } from "./journal";
+
 export { Desk };
 
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
@@ -32,6 +34,13 @@ export default {
       if (url.pathname === "/api/test-push" && req.method === "POST") return json(await desk.testPush());
       if (url.pathname === "/api/check" && req.method === "POST") return json(await desk.checkKeys());
       if (url.pathname === "/api/precheck" && req.method === "POST") return json(await desk.precheck(await body()));
+      if (url.pathname === "/api/report" && req.method === "GET") {
+        const period = url.searchParams.get("period") ?? "day";
+        if (!["day", "week", "month", "ytd", "custom"].includes(period)) return json({ error: "Unknown period." }, 400);
+        return json(await desk.report({ period: period as Period, from: url.searchParams.get("from") ?? undefined, to: url.searchParams.get("to") ?? undefined }));
+      }
+      if (url.pathname === "/api/learning" && req.method === "GET") return json(await desk.learning());
+      if (url.pathname === "/api/learning" && req.method === "POST") return json(await desk.learn());
       if (url.pathname === "/api/chart" && req.method === "GET") {
         const symbol = (url.searchParams.get("symbol") ?? "").toUpperCase();
         if (!/^[A-Z.]{1,6}$/.test(symbol)) return json({ error: "Bad symbol." }, 400);

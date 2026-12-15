@@ -296,6 +296,14 @@ export class Market {
     await this.ib.request("DELETE", `/iserver/account/${id}/order/${orderId}`);
   }
 
+  /** Fills of the last 7 days (IBKR keeps no more here), with what each cost in commission. */
+  async executions(): Promise<{ id: string; ref: string; at: number; symbol: string; side: string; commission: number }[]> {
+    const rows = await this.ib.request<{ execution_id?: string; order_ref?: string; trade_time_r?: number; symbol?: string; side?: string; commission?: string | number }[]>("GET", "/iserver/account/trades", { query: { days: 7 } });
+    return (Array.isArray(rows) ? rows : [])
+      .filter((r) => r.execution_id && r.order_ref)
+      .map((r) => ({ id: r.execution_id!, ref: r.order_ref!, at: r.trade_time_r ?? Date.now(), symbol: r.symbol ?? "", side: r.side ?? "", commission: Math.abs(num(r.commission)) }));
+  }
+
   // ---- options ---------------------------------------------------------------------------------------------------
 
   /** Listed option months for a stock, e.g. ["JAN27", "FEB27"]. */

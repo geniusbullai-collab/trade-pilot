@@ -126,6 +126,7 @@ export interface Trade {
   candidates?: (Kpis & { ruleScore: number; direction: "long" | "short"; tags: string[] })[];
   shortlist?: Plan[];
   pick?: number;
+  aiPick?: number; // the AI's own pick; "pick" changes when the trader approves another idea
   pickReason?: string;
   plan?: Plan; // the approved/selected plan
   live?: { at: string; kpis: Kpis; values: Record<string, number>; met: (boolean | null)[]; exitMet: (boolean | null)[]; bid: number; ask: number };

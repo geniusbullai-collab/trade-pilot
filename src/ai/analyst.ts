@@ -14,6 +14,8 @@ const BETAS = ["server-side-fallback-2026-07-01"];
 // Claude Opus 5.5 list prices, US$ per token, and web search per use.
 const PRICE_IN = 4 / 1e6;
 const PRICE_OUT = 20 / 1e6;
+const PRICE_CACHE_READ = 0.2 / 1e6;
+const PRICE_CACHE_WRITE = 5 / 1e6;
 const PRICE_SEARCH = 10 / 1000;
 
 export interface AiEnv {
@@ -21,8 +23,8 @@ export interface AiEnv {
   CLAUDE_MODEL?: string;
 }
 
-function usageCost(u: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null; server_tool_use?: { web_search_requests?: number } | null }): number {
-  return (u.input_tokens ?? 0) * PRICE_IN + (u.cache_read_input_tokens ?? 0) * PRICE_IN * 0.1 + (u.output_tokens ?? 0) * PRICE_OUT + (u.server_tool_use?.web_search_requests ?? 0) * PRICE_SEARCH;
+function usageCost(u: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null; server_tool_use?: { web_search_requests?: number } | null }): number {
+  return (u.input_tokens ?? 0) * PRICE_IN + (u.cache_read_input_tokens ?? 0) * PRICE_CACHE_READ + (u.cache_creation_input_tokens ?? 0) * PRICE_CACHE_WRITE + (u.output_tokens ?? 0) * PRICE_OUT + (u.server_tool_use?.web_search_requests ?? 0) * PRICE_SEARCH;
 }
 
 const ConditionZ = z.object({
@@ -67,6 +69,12 @@ const ReviewZ = z.object({
   action: z.enum(["hold", "move_stop", "close"]),
   new_stop: z.number().nullable(),
   note: z.string(),
+});
+
+const LessonsZ = z.object({
+  summary: z.string(),
+  lessons: z.array(z.object({ text: z.string(), why: z.string() })),
+  suggestions: z.array(z.string()),
 });
 
 export type RawPlan = z.infer<typeof PlanZ>;
@@ -139,7 +147,7 @@ SYMBOLS:
   }
 
   /** Five trade ideas with full plans, and the one to take. */
-  async shortlist(req: TradeRequest, market: MarketView, candidates: Candidate[], notes: Record<string, string>): Promise<z.infer<typeof ShortlistZ>> {
+  async shortlist(req: TradeRequest, market: MarketView, candidates: Candidate[], notes: Record<string, string>, trackRecord = ""): Promise<z.infer<typeof ShortlistZ>> {
     const p = RISK[req.risk];
     const now = new Date().toLocaleString("en-US", { timeZone: "America/New_York", dateStyle: "full", timeStyle: "short" });
     const instruments = req.instruments === "stocks" ? "stocks/ETFs only (instrument must be \"stock\")" : req.instruments === "options" ? "options only (instrument \"option\"; we buy a single call for long ideas or a single put for short ideas, about 0.55 delta)" : "stocks/ETFs or single options (you choose per idea)";
@@ -170,7 +178,7 @@ Sectors: ${market.sectors.map((s) => `${s.name} ${s.changePct}%`).join(", ")}
 CANDIDATES (ranked by our rule score; direction is the rules' suggestion, you may disagree):
 ${candidates.map((c) => `- [${c.ruleScore} ${c.direction}; ${c.tags.join(", ")}] ${fmtK(c)}\n  News: ${notes[c.symbol] ?? "none found"}`).join("\n")}
 
-Pick the 5 best trades from these candidates (fewer if fewer are any good), best first, each with a complete plan. Base stop and target on the chart levels and ATR above, not round numbers. Avoid names with earnings inside the holding period unless the trader is high risk. Then choose the single best one (pick_index, 0-based) and explain why in 2-3 sentences. If the market or the setups are poor right now, set no_trade true with the reason (still list what you looked at).
+${trackRecord ? `${trackRecord}\n\n` : ""}Pick the 5 best trades from these candidates (fewer if fewer are any good), best first, each with a complete plan. Base stop and target on the chart levels and ATR above, not round numbers. Avoid names with earnings inside the holding period unless the trader is high risk. Then choose the single best one (pick_index, 0-based) and explain why in 2-3 sentences. If the market or the setups are poor right now, set no_trade true with the reason (still list what you looked at).
 Write thesis, market_fit and fundamentals in at most 35 words each; risks as 2-3 short items; score 0-100 is your conviction.`;
 
     const res = await this.client.beta.messages.parse({
@@ -184,6 +192,26 @@ Write thesis, market_fit and fundamentals in at most 35 words each; risks as 2-3
     });
     this.spent += usageCost(res.usage);
     if (res.stop_reason === "refusal" || !res.parsed_output) throw new Error(`Claude gave no usable plan (${res.stop_reason}).`);
+    return res.parsed_output;
+  }
+
+  /** After the session: what do the results say? Writes the short list of lessons the next shortlist will see. */
+  async learn(record: string, today: string, current: { text: string; why: string }[]): Promise<z.infer<typeof LessonsZ>> {
+    const res = await this.client.beta.messages.parse({
+      model: this.model,
+      max_tokens: 8000,
+      betas: BETAS,
+      fallbacks: "default",
+      output_config: { effort: "medium", format: betaZodOutputFormat(LessonsZ) },
+      system: `You review the results of a short-term trading desk whose plans you write, and keep its list of lessons. Be a sceptical statistician: a handful of trades proves nothing, results on one day are correlated, and a rule fitted to a few cases usually fails next week.
+- lessons: at most 6, each one sentence the desk can act on when it picks setups, entry conditions, stops or targets, or decides to stand aside. "why" states the evidence with its number of cases. Keep, reword, merge or drop the current lessons as the evidence requires; drop any that the results contradict. Facts about mechanics (an entry that can't trigger, fees that eat the target) may rest on few cases; claims about what makes money need at least 10. With little evidence return few lessons or none.
+- Lessons can never loosen the loss limit, the minimum reward:risk or the trader's confirmations.
+- suggestions: at most 3 things only the trader can change (budget, risk level, holding time, rules in the code), or none.
+- summary: two or three plain sentences for the trader about what the results show and how sure that is.`,
+      messages: [{ role: "user", content: `${record}\n\nNEWLY DECIDED IDEAS AND REAL TRADES\n${today}\n\nCURRENT LESSONS\n${current.length ? current.map((l) => `- ${l.text} (${l.why})`).join("\n") : "none"}` }],
+    });
+    this.spent += usageCost(res.usage);
+    if (res.stop_reason === "refusal" || !res.parsed_output) throw new Error(`Claude gave no lessons (${res.stop_reason}).`);
     return res.parsed_output;
   }
 

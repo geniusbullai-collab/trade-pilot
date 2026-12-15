@@ -52,3 +52,14 @@ loosening loss or reward:risk limits:
 NOT yet exercised: a paid scan on the new code, a go-ahead, a real order. The seven-scan day is no evidence of an edge.
 Local run needs `ACCESS_AUD=""` in .dev.vars (set) to skip sign-in. Right after a deploy the Desk can run old code for
 a few seconds (RPC "does not implement"). Records can be read from the signed-in app in the browser pane.
+
+**Admin tab + learning loop (built 2026-12-15, NOT deployed until the open trade ends; check the live version):**
+Admin (#/admin): journal, P&L and costs by day / week / month / YTD / custom (New York days; P&L on the closing day, costs
+on the day spent). `costs` table = every scan (failed ones too), review, learning run, IBKR commission
+(/iserver/account/trades, matched by order_ref "tp-<trade>-", only 7 days back, so it is synced after each close).
+Learning: 10 min after each close every shortlisted idea, approved or not, is replayed on 5-min bars with the live
+entry rules (`src/learning.ts`), then Claude rewrites at most 6 lessons; track record + lessons go into the next
+shortlist prompt. It can't change loss limits, reward:risk or confirmations. Same stock/day/direction counts once;
+under 10 cases = "too early". Replays of the 12-15 DIS/AMZN plans matched what happened live (cancelled).
+Plans now show risk and gain at the worst allowed fill (`maxEntry`), not at the ideal entry.
+Fees and scan cost are large against small trades; raised with the owner.

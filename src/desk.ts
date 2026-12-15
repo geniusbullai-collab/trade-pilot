@@ -9,10 +9,12 @@ import { Market, type Account, type Bar, type Quote } from "./ibkr/market";
 import { computeKpis, conditionMet, liveValues, type Kpis } from "./analysis/kpis";
 import { kpisFor, moodOf, scanMarket } from "./analysis/screen";
 import { Analyst } from "./ai/analyst";
-import { attachOption, requestWarnings, sizePlan, staleReason } from "./planner";
+import { attachOption, nyEpoch, requestWarnings, sizePlan, staleReason, tradingDays } from "./planner";
+import { periodDays, periodInstants, summarize, type CostKind, type CostRow, type Period, type TradeRow } from "./journal";
+import { evidence, replayPlan, trackRecord, trackRecordText, type Lesson, type Outcome } from "./learning";
 import { bracketOrders, bracketSpec, closeOrderBody, stopOrderBody } from "./orders";
 import { makeNotifier } from "./notify";
-import { marketOpen, marketStatusText, nyClock } from "./market-hours";
+import { closeMinutes, isTradingDay, marketOpen, marketStatusText, nyClock } from "./market-hours";
 import { ACTIVE, RISK, type Ask, type Plan, type Trade, type TradeRequest } from "./types";
 
 export interface Env {
@@ -62,6 +64,14 @@ export class Desk extends DurableObject<Env> {
     this.sql.exec("CREATE TABLE IF NOT EXISTS trades (id TEXT PRIMARY KEY, created_at TEXT, status TEXT, json TEXT)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS conids (symbol TEXT PRIMARY KEY, conid INTEGER)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS costs (id TEXT PRIMARY KEY, at TEXT, kind TEXT, trade_id TEXT, usd REAL, detail TEXT)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS costs_at ON costs (at)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS outcomes (trade_id TEXT, idx INTEGER, day TEXT, json TEXT, PRIMARY KEY (trade_id, idx))");
+    // Scans made before the cost ledger existed: one entry each, from the cost stored on the trade.
+    if (!this.kvGet("costsBackfilled", false)) {
+      this.sql.exec("INSERT OR IGNORE INTO costs SELECT 'scan-' || id, created_at, 'ai_scan', id, json_extract(json, '$.cost.claudeUsd'), 'Market scan' FROM trades WHERE json_extract(json, '$.cost.claudeUsd') > 0");
+      this.kvSet("costsBackfilled", true);
+    }
   }
 
   // ---- plumbing --------------------------------------------------------------------------------------------------
@@ -148,6 +158,7 @@ export class Desk extends DurableObject<Env> {
   // ---- public API (called by the Worker) ---------------------------------------------------------------------------
 
   async overview() {
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(this.nextHousekeeping());
     let account: Account | undefined;
     let ibkrError: string | undefined;
     try {
@@ -274,7 +285,8 @@ export class Desk extends DurableObject<Env> {
     return out;
   }
 
-  async settings(patch: { killSwitch?: boolean }) {
+  async settings(patch: { killSwitch?: boolean; learningOn?: boolean }) {
+    if (typeof patch.learningOn === "boolean") this.kvSet("learningOn", patch.learningOn);
     if (typeof patch.killSwitch === "boolean") this.kvSet("killSwitch", patch.killSwitch);
     return { killSwitch: this.kvGet("killSwitch", false) };
   }
@@ -407,7 +419,7 @@ export class Desk extends DurableObject<Env> {
         t.candidates = scan.candidates;
       });
       await step(4, "Claude is shortlisting the best 5 and writing the plans");
-      const out = await analyst.shortlist(req, market, scan.candidates, research.notes);
+      const out = await analyst.shortlist(req, market, scan.candidates, research.notes, this.learningText());
       let plans = out.shortlist.slice(0, 5).map((raw) => sizePlan(raw, req, Date.now(), scan.candidates.find((c) => c.symbol === raw.symbol.toUpperCase())?.atr1d));
       let pick = Math.min(Math.max(0, Math.round(out.pick_index)), Math.max(0, plans.length - 1));
       // The pick must pass every check; otherwise the next one that does.
@@ -421,12 +433,12 @@ export class Desk extends DurableObject<Env> {
       }
       await m.releaseLines();
       const spent = analyst.spent;
-      this.kvSet("claudeSpent", this.kvGet("claudeSpent", 0) + spent);
       const t = await this.update(id, (t) => {
         if (t.status !== "scanning") return;
         t.cost.claudeUsd = r2(spent);
         t.shortlist = plans;
         t.pick = pick;
+        t.aiPick = pick;
         t.pickReason = out.pick_reason;
         const usable = plans.length > 0 && !plans[pick].problems.length && !out.no_trade;
         t.status = usable ? "proposed" : "no_trade";
@@ -446,8 +458,207 @@ export class Desk extends DurableObject<Env> {
         this.event(t, "error", t.progress.note);
       }).catch(() => undefined);
     } finally {
+      // Failed and cancelled scans cost money too.
+      this.recordCost("ai_scan", analyst.spent, id, "Market scan");
       this.scanning.delete(id);
     }
+  }
+
+  // ---- journal, costs and learning (the Admin tab) -----------------------------------------------------------------
+
+  private recordCost(kind: CostKind, usd: number, tradeId: string | null, detail: string, id = `${kind}-${crypto.randomUUID()}`, at = nowIso()) {
+    if (!(usd > 0)) return;
+    this.sql.exec("INSERT OR REPLACE INTO costs (id, at, kind, trade_id, usd, detail) VALUES (?, ?, ?, ?, ?, ?)", id, at, kind, tradeId, usd, detail);
+    if (kind !== "commission") this.kvSet("claudeSpent", this.kvGet("claudeSpent", 0) + usd);
+  }
+
+  /** Copies the commission of every Trade Pilot fill from IBKR (orders carry our "tp-<trade>-" reference). */
+  private async syncCommissions() {
+    for (const x of await this.market().executions()) {
+      const tradeId = /^tp-([\w]+)-/.exec(x.ref)?.[1];
+      if (tradeId && x.commission > 0) this.recordCost("commission", x.commission, tradeId, `IBKR ${x.symbol} ${x.side}`, `exec-${x.id}`, new Date(x.at).toISOString());
+    }
+  }
+
+  async report(q: { period: Period; from?: string; to?: string }) {
+    let range: { from: string; to: string };
+    try {
+      range = periodDays(q.period, q.from, q.to);
+    } catch (e) {
+      throw new HttpError(400, (e as Error).message);
+    }
+    let commissionError: string | undefined;
+    await this.syncCommissions().catch((e) => (commissionError = (e as Error).message));
+    const { start, end } = periodInstants(range);
+    const f = "(created_at >= ? AND created_at < ?) OR (json_extract(json, '$.closedAt') >= ? AND json_extract(json, '$.closedAt') < ?)";
+    const trades = this.sql
+      .exec<{ id: string; created_at: string; status: string; closed: string | null; pnl: number | null; plan: string | null; ord: string | null }>(
+        `SELECT id, created_at, status, json_extract(json, '$.closedAt') closed, json_extract(json, '$.pnl') pnl, json_extract(json, '$.plan.symbol') plan, json_extract(json, '$.order.cOID') ord FROM trades WHERE ${f} ORDER BY created_at DESC`,
+        start, end, start, end,
+      )
+      .toArray()
+      .map((r): TradeRow => ({ id: r.id, createdAt: r.created_at, status: r.status, closedAt: r.closed, pnl: r.pnl, approved: !!r.plan, ordered: !!r.ord }));
+    const costs = this.sql
+      .exec<{ at: string; kind: CostKind; trade_id: string | null; usd: number; detail: string }>("SELECT at, kind, trade_id, usd, detail FROM costs WHERE at >= ? AND at < ? ORDER BY at DESC", start, end)
+      .toArray()
+      .map((r): CostRow => ({ at: r.at, kind: r.kind, tradeId: r.trade_id, usd: r.usd, detail: r.detail }));
+    const shown = trades.slice(0, 100);
+    const journal = shown.map((row) => {
+      const t = this.read(row.id)!;
+      const p = t.plan ?? t.shortlist?.[t.pick ?? 0];
+      const own = this.sql.exec<{ ai: number | null; com: number | null }>("SELECT SUM(CASE WHEN kind != 'commission' THEN usd END) ai, SUM(CASE WHEN kind = 'commission' THEN usd END) com FROM costs WHERE trade_id = ?", t.id).one();
+      return {
+        ...this.summary(t),
+        symbol: p?.symbol,
+        direction: p?.direction,
+        approved: row.approved,
+        quantity: t.order?.qty,
+        fill: t.order?.fill,
+        exitFill: t.order?.exitFill,
+        mood: t.market?.mood,
+        setup: p?.setup,
+        pickReason: t.pickReason,
+        ai: own.ai ?? 0,
+        commission: own.com ?? 0,
+        aiNotes: t.aiNotes,
+        events: t.events,
+        replays: this.outcomes("trade_id = ?", t.id).map((o) => ({ symbol: o.symbol, direction: o.direction, picked: o.picked, result: o.result, netR: o.netR })),
+      };
+    });
+    return { ...summarize(trades, costs, range), journal, journalTotal: trades.length, costLines: costs.slice(0, 200), commissionError };
+  }
+
+  private outcomes(where = "1 = 1", ...args: string[]): Outcome[] {
+    return this.sql.exec<{ json: string }>(`SELECT json FROM outcomes WHERE ${where} ORDER BY day, trade_id, idx`, ...args).toArray().map((r) => JSON.parse(r.json) as Outcome);
+  }
+
+  private learningText(): string {
+    if (!this.kvGet("learningOn", true)) return "";
+    return trackRecordText(trackRecord(this.outcomes()), this.kvGet<{ lessons: Lesson[] }>("lessons", { lessons: [] }).lessons);
+  }
+
+  learning() {
+    const record = trackRecord(this.outcomes());
+    return { on: this.kvGet("learningOn", true), record, evidence: evidence(record.all.n), review: this.kvGet<unknown>("lessons", null), next: new Date(this.nextLearning()).toISOString(), error: this.kvGet<string | null>("learnError", null) };
+  }
+
+  /** Replays every undecided idea of the last 10 days. Returns the newly decided ones. */
+  private async replayIdeas(): Promise<Outcome[]> {
+    const m = this.market();
+    const since = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    const trades = this.sql.exec<{ json: string }>("SELECT json FROM trades WHERE created_at >= ? AND json_extract(json, '$.shortlist[0].symbol') IS NOT NULL ORDER BY created_at", since).toArray().map((r) => JSON.parse(r.json) as Trade);
+    const cache = new Map<string, Promise<[Bar[], Bar[]]>>();
+    const bars = (s: string) => {
+      if (!cache.has(s)) cache.set(s, Promise.all([m.bars(s, "1y", "1d"), m.bars(s, "10d", "5min")]));
+      return cache.get(s)!;
+    };
+    const fresh: Outcome[] = [];
+    for (const t of trades) {
+      if (t.id.startsWith("demo")) continue;
+      const known = new Set(this.outcomes("trade_id = ?", t.id).map((o) => o.idx));
+      const from = Date.parse(t.events.find((e) => e.kind === "ai")?.at ?? t.market?.at ?? t.createdAt);
+      for (const [idx, plan] of (t.shortlist ?? []).entries()) {
+        if (known.has(idx) || plan.problems.some((p) => p.startsWith("Stop and target"))) continue;
+        try {
+          const [[daily, five], [sd, sf]] = await Promise.all([bars(plan.symbol), bars("SPY")]);
+          const res = replayPlan(plan, from, daily, five, sd, sf);
+          if (!res) continue;
+          const o: Outcome = { ...res, tradeId: t.id, idx, day: nyClock(from).date, symbol: plan.symbol, direction: plan.direction, instrument: plan.instrument, setup: plan.setup, score: plan.score, mood: t.market?.mood ?? "", risk: t.request.risk, horizon: t.request.horizon, picked: idx === (t.aiPick ?? t.pick), noTrade: t.events.some((e) => e.kind === "ai" && e.text.startsWith("No trade")), approved: t.plan?.symbol === plan.symbol && idx === t.pick };
+          this.sql.exec("INSERT OR REPLACE INTO outcomes (trade_id, idx, day, json) VALUES (?, ?, ?, ?)", o.tradeId, o.idx, o.day, JSON.stringify(o));
+          fresh.push(o);
+        } catch (e) {
+          if (plan.symbol === "SPY" || !(e instanceof IbkrError)) throw e;
+          console.error(`replay ${plan.symbol}`, e); // one symbol without history must not stop the rest
+        }
+      }
+    }
+    return fresh;
+  }
+
+  private learningNow = false;
+  /** Replay, then let Claude rewrite the lessons when there are new results. */
+  async learn(): Promise<{ decided: number }> {
+    if (this.learningNow) throw new HttpError(409, "A review is already running.");
+    this.learningNow = true;
+    try {
+      const fresh = await this.replayIdeas();
+      const reviewedAt = this.kvGet<{ at?: string }>("lessons", {}).at ?? "";
+      const pending = [...this.kvGet<string[]>("lessonsPending", []), ...fresh.map((o) => `${o.tradeId}|${o.idx}`)];
+      this.kvSet("lessonsPending", pending); // kept until Claude has seen them, also if this call fails
+      const closed = this.list(200).filter((t) => t.status === "closed" && (t.closedAt ?? "") > reviewedAt && !t.id.startsWith("demo"));
+      if (pending.length || closed.length) {
+        const wanted = new Set(pending);
+        const news = [
+          ...this.outcomes().filter((o) => wanted.has(`${o.tradeId}|${o.idx}`)).slice(-80).map((o) => `${o.day} ${o.direction} ${o.symbol}${o.picked ? " [pick]" : ""}, ${o.setup}, score ${o.score}, ${o.mood}, ${o.risk} risk, ${o.horizon}: ${o.result}${o.netR === null ? "" : ` ${o.netR}R after fees (${o.r}R before)`}`),
+          ...closed.map((t) => `REAL TRADE ${t.plan?.direction} ${t.plan?.symbol} (${t.plan?.setup}): ${t.progress.note}`),
+        ].join("\n");
+        const a = new Analyst(this.env);
+        const current = this.kvGet<{ lessons: Lesson[] }>("lessons", { lessons: [] }).lessons;
+        const record = trackRecord(this.outcomes());
+        try {
+          const out = await a.learn(trackRecordText(record, []) || "No replayed ideas yet.", news, current);
+          this.kvSet("lessons", { at: nowIso(), cases: record.all.n, summary: out.summary, lessons: out.lessons.slice(0, 6), suggestions: out.suggestions.slice(0, 3) });
+          this.kvSet("lessonsPending", []);
+        } finally {
+          this.recordCost("ai_learning", a.spent, null, "Learning review");
+        }
+      }
+      this.kvSet("learnError", null);
+      return { decided: fresh.length };
+    } catch (e) {
+      this.kvSet("learnError", (e as Error).message);
+      throw e;
+    } finally {
+      this.learningNow = false;
+    }
+  }
+
+  /** Ten minutes after the close of the next session whose review hasn't run (30 minutes later after a failure). */
+  private nextLearning(): number {
+    const retry = this.kvGet("learnRetryAt", 0);
+    if (retry > Date.now()) return retry;
+    const done = this.kvGet("learnedDay", "");
+    const c = nyClock();
+    const days = [c.date, ...tradingDays(2)].filter((d, i, a) => a.indexOf(d) === i && d !== done);
+    for (const d of days) {
+      const noon = nyClock(nyEpoch(d, 720));
+      if (isTradingDay(noon)) return nyEpoch(d, closeMinutes(noon) + 10);
+    }
+    return Date.now() + 86_400_000;
+  }
+
+  private nextHousekeeping(): number {
+    const due = this.kvGet("commissionsDue", 0);
+    return Math.max(Date.now() + 5_000, Math.min(this.nextLearning(), due || Infinity));
+  }
+
+  private async housekeeping() {
+    const due = this.kvGet("commissionsDue", 0);
+    if (due && Date.now() >= due) {
+      this.kvSet("commissionsDue", 0); // the Admin tab asks IBKR again anyway
+      await this.syncCommissions().catch((e) => console.error("commissions", e));
+    }
+    if (this.learningNow || Date.now() < this.nextLearning()) return;
+    const day = nyClock().date;
+    const tries = this.kvGet("learnTries", 0);
+    if (!this.kvGet("learningOn", true)) {
+      this.kvSet("learnedDay", day);
+      return;
+    }
+    const finished = () => {
+      this.kvSet("learnedDay", day);
+      this.kvSet("learnTries", 0);
+      this.kvSet("learnRetryAt", 0);
+    };
+    // In the background: an open position must not wait for the review.
+    this.kvSet("learnRetryAt", Date.now() + 30 * MIN);
+    this.ctx.waitUntil(
+      this.learn().then(finished, (e) => {
+        console.error("learning", e);
+        if (tries >= 3) finished(); // nothing is lost: undecided ideas are picked up at the next close
+        else this.kvSet("learnTries", tries + 1);
+      }),
+    );
   }
 
   // ---- approve / place / close -------------------------------------------------------------------------------------
@@ -626,11 +837,14 @@ export class Desk extends DurableObject<Env> {
         }).catch(() => undefined);
       }
     }
+    await this.housekeeping();
     const still = this.active();
-    if (still.length) {
+    const later = this.nextHousekeeping();
+    if (!still.length) await this.ctx.storage.setAlarm(later);
+    else {
       const busy = still.some((t) => ["working", "closing", "ordering"].includes(t.status));
       const armed = still.some((t) => t.status === "armed" || t.status === "entry_ready");
-      await this.ctx.storage.setAlarm(Date.now() + (open ? (busy ? 15_000 : armed ? 30_000 : MIN) : 10 * MIN));
+      await this.ctx.storage.setAlarm(Math.min(later, Date.now() + (open ? (busy ? 15_000 : armed ? 30_000 : MIN) : 10 * MIN)));
     }
   }
 
@@ -738,7 +952,7 @@ export class Desk extends DurableObject<Env> {
     if (t.status === "open" && t.order?.fill && (!t.lastReviewAt || now - new Date(t.lastReviewAt).getTime() > REVIEW_EVERY) && this.env.ANTHROPIC_API_KEY) {
       const a = new Analyst(this.env);
       review = await a.review(plan, k, spy, t.order.fill, t.order.stop, Math.round((now - new Date(t.order.filledAt ?? now).getTime()) / MIN)).catch(() => undefined);
-      this.kvSet("claudeSpent", this.kvGet("claudeSpent", 0) + a.spent);
+      this.recordCost("ai_review", a.spent, t.id, `Review of ${plan.symbol}`);
     }
 
     const tt = await this.update(t.id, (x) => {
@@ -843,5 +1057,6 @@ export class Desk extends DurableObject<Env> {
       if (st && st.status === "working") await m.cancel(oid).catch(() => undefined);
     }
     await this.push(t, `${t.plan?.symbol} closed`, t.progress.note, true);
+    this.kvSet("commissionsDue", Date.now() + 2 * MIN); // IBKR posts the commission shortly after the fill
   }
 }
