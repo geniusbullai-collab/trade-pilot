@@ -63,3 +63,8 @@ shortlist prompt. It can't change loss limits, reward:risk or confirmations. Sam
 under 10 cases = "too early". Replays of the 12-15 DIS/AMZN plans matched what happened live (cancelled).
 Plans now show risk and gain at the worst allowed fill (`maxEntry`), not at the ideal entry.
 Fees and scan cost are large against small trades; raised with the owner.
+
+First REAL trade, 2026-12-15: short 8 NKE filled 33.565 (12:50 ET), stopped out 33.935 (about 15:05 ET), P&L -US$2.96 before
+commissions. Entry, bracket, stop fill and target cancellation all worked live at IBKR.
+Admin tab + learning: committed and pushed, deploy still pending as of 15:10 ET 2026-12-15.
+After deploying, check /api/report and /api/learning in the live app; the first AI lessons call is untested.
