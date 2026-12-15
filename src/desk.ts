@@ -9,7 +9,7 @@ import { Market, type Account, type Bar, type Quote } from "./ibkr/market";
 import { computeKpis, conditionMet, liveValues, type Kpis } from "./analysis/kpis";
 import { kpisFor, moodOf, scanMarket } from "./analysis/screen";
 import { Analyst } from "./ai/analyst";
-import { attachOption, nyEpoch, requestWarnings, sizePlan, staleReason, tradingDays } from "./planner";
+import { attachOption, entryBlock, nyEpoch, requestWarnings, sizePlan, staleReason, stockStopBroken, tradingDays } from "./planner";
 import { periodDays, periodInstants, summarize, type CostKind, type CostRow, type Period, type TradeRow } from "./journal";
 import { evidence, replayPlan, trackRecord, trackRecordText, type Lesson, type Outcome } from "./learning";
 import { bracketOrders, bracketSpec, closeOrderBody, stopOrderBody } from "./orders";
@@ -38,6 +38,7 @@ export interface Env {
 const MIN = 60_000;
 const REVIEW_EVERY = 30 * MIN;
 const ASK_TIMEOUT = 20 * MIN;
+const CLOSE_LATE = 2 * MIN; // a close still unfilled after this alerts the trader
 const nowIso = () => new Date().toISOString();
 const r2 = (x: number) => Math.round(x * 100) / 100;
 
@@ -701,6 +702,9 @@ export class Desk extends DurableObject<Env> {
     try {
       const q = await m.quote(plan.symbol);
       const long = plan.direction === "long";
+      const px = long ? q.ask || q.last : q.bid || q.last;
+      const block = entryBlock(plan, px);
+      if (block) throw new IbkrError(block);
       let limit: number;
       let qty: number;
       let conid = q.conid;
@@ -708,15 +712,15 @@ export class Desk extends DurableObject<Env> {
         const [oq] = await m.optionQuotes([{ conid: plan.option.conid, expiry: plan.option.expiry, strike: plan.option.strike }], plan.symbol, plan.option.right);
         const mid = oq.bid > 0 && oq.ask > 0 ? (oq.bid + oq.ask) / 2 : oq.last;
         if (!(mid > 0)) throw new IbkrError("The option has no live price; not sending.");
-        limit = r2(Math.min(oq.ask || mid, plan.option.premium * 1.1));
+        const most = r2(plan.option.premium * 1.1);
+        if ((oq.ask || mid) > most) throw new IbkrError(`The option now costs ${oq.ask || mid}, more than 10% above the plan's ${plan.option.premium}; not chasing.`);
+        limit = r2(oq.ask || mid);
+        if (limit <= plan.option.stopPremium) throw new IbkrError(`The option is at ${limit}, already at its stop ${plan.option.stopPremium}.`);
         const riskPer = (limit - plan.option.stopPremium) * 100;
         const cap = (t0.request.budget * RISK[t0.request.risk].lossPctOfBudget) / 100;
         qty = Math.max(0, Math.min(plan.quantity, Math.floor(cap / riskPer), Math.floor(t0.request.budget / (limit * 100))));
         conid = plan.option.conid;
       } else {
-        const px = long ? q.ask || q.last : q.bid || q.last;
-        if (long ? px > plan.maxEntry : px < plan.maxEntry) throw new IbkrError(`Price ${px} has run past the plan's limit ${plan.maxEntry}; not chasing.`);
-        if (long ? px <= plan.stop : px >= plan.stop) throw new IbkrError(`Price ${px} is already through the stop ${plan.stop}.`);
         limit = r2(px);
         const cap = (t0.request.budget * RISK[t0.request.risk].lossPctOfBudget) / 100;
         qty = Math.max(0, Math.min(plan.quantity, Math.floor(cap / Math.abs(limit - plan.stop)), Math.floor(t0.request.budget / limit)));
@@ -732,7 +736,7 @@ export class Desk extends DurableObject<Env> {
       const t = await this.update(id, (t) => {
         t.status = "working";
         t.ask = undefined;
-        t.order = { entryId, stopId, targetId, cOID, qty, conid, openSide: spec.openSide, isOption: plan.instrument === "option", limit, stop: spec.stop, target: spec.target };
+        t.order = { entryId, stopId, targetId, cOID, qty, conid, openSide: spec.openSide, isOption: plan.instrument === "option", limit, stop: spec.stop, target: spec.target, stockAtEntry: px };
         t.progress.note = `Order working: ${spec.openSide} ${qty} @ ${limit}`;
         this.event(t, "order", `Sent to IBKR: ${spec.openSide} ${qty} ${plan.instrument === "option" ? plan.option?.label : plan.symbol} limit ${limit}, stop ${spec.stop}, target ${spec.target} (orders ${entryId}/${stopId}/${targetId}).`);
       });
@@ -742,6 +746,7 @@ export class Desk extends DurableObject<Env> {
       const t = await this.update(id, (t) => {
         t.status = "armed";
         t.ask = undefined;
+        if (plan.instrument === "option") t.dismissedUntil = new Date(Date.now() + 5 * MIN).toISOString(); // don't ask again every 30 seconds
         this.event(t, "error", `Order not sent: ${(e as Error).message}`);
         t.progress.note = `Order not sent: ${(e as Error).message}`;
       });
@@ -750,38 +755,171 @@ export class Desk extends DurableObject<Env> {
     }
   }
 
+  private async optionQuote(t: Trade) {
+    const p = t.plan!.option!;
+    const [q] = await this.market().optionQuotes([{ conid: p.conid, expiry: p.expiry, strike: p.strike }], t.plan!.symbol, p.right);
+    return q;
+  }
+
+  /** Cancels the resting stop and target and waits until IBKR confirms it, so a close can never sell twice.
+   *  Returns the exit that filled meanwhile, if one did, and what a partly filled one already sold. */
+  private async cancelExits(o: NonNullable<Trade["order"]>): Promise<{ filled?: { price: number; why: string }; soldQty: number; soldValue: number }> {
+    const m = this.market();
+    const ids = [[o.stopId, "Stop hit"], [o.targetId, "Target hit"]].filter((x): x is [string, string] => !!x[0]);
+    for (let round = 0; round < 8; round++) {
+      const states = await Promise.all(ids.map(([oid]) => m.orderState(oid)));
+      const hit = states.findIndex((s) => s.status === "filled");
+      if (hit >= 0) return { filled: { price: states[hit].avgPrice, why: ids[hit][1] }, soldQty: 0, soldValue: 0 };
+      if (states.every((s) => s.status === "cancelled" || s.status === "rejected")) {
+        return { soldQty: states.reduce((a, s) => a + s.filledQty, 0), soldValue: states.reduce((a, s) => a + s.filledQty * s.avgPrice, 0) };
+      }
+      if (round === 0) for (const [k, [oid]] of ids.entries()) if (states[k].status === "working" || states[k].status === "partial") await m.cancel(oid).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 700));
+    }
+    throw new IbkrError("IBKR hasn't confirmed cancelling the stop and target, so no closing order was sent");
+  }
+
+  /** After a close that didn't go through: back to "open", with a stop resting at IBKR again if it was cancelled. */
+  private async reprotect(id: string, why: string): Promise<Trade> {
+    const t0 = this.getTrade(id);
+    const o = t0.order!;
+    const m = this.market();
+    const left = o.qty - (o.closedQty ?? 0);
+    let text: string;
+    let stopId = o.stopId;
+    try {
+      const st = o.stopId ? await m.orderState(o.stopId) : undefined;
+      if (st?.status === "filled") {
+        await this.finish(id, st.avgPrice, "Stop hit");
+        return this.getTrade(id);
+      }
+      if (st?.status === "working" || st?.status === "partial") text = `Your stop ${o.stop} is still at IBKR.`;
+      else {
+        const [placed] = await m.ib.placeOrders([{ ...stopOrderBody({ ...o, qty: left }, o.stop), cOID: `${o.cOID}-stop-${Date.now().toString(36)}` }]);
+        stopId = placed.orderId;
+        text = `A new stop at ${o.stop} is at IBKR (order ${stopId}); there is no take-profit order now.`;
+      }
+    } catch (e) {
+      text = `NO STOP is confirmed at IBKR (${(e as Error).message}). Check IBKR now.`;
+    }
+    const t = await this.update(id, (x) => {
+      x.status = "open";
+      x.ask = undefined;
+      x.order!.stopId = stopId;
+      x.order!.exitId = undefined;
+      x.order!.closingAt = undefined;
+      x.progress.note = `Not closed: ${why}`;
+      this.event(x, "error", `Not closed: ${why}. ${text}`);
+    });
+    await this.push(t, "CLOSE FAILED", `${t.plan?.symbol}: ${why}. ${text} The position is still open.`, true);
+    return t;
+  }
+
   private async closePosition(id: string, reason: string): Promise<Trade> {
+    const before = this.getTrade(id);
+    if (before.status !== "open" && before.status !== "exit_ready") throw new HttpError(409, "There's no open position on this trade.");
+    // Checked before anything is cancelled, so a refusal here leaves the stop and target working.
+    if (!marketOpen()) throw new HttpError(409, "The market is closed, so nothing was sent. Your stop and target stay at IBKR.");
+    if (before.order!.isOption && !((await this.optionQuote(before)).bid > 0)) throw new HttpError(409, "There's no buyer for this option right now, so nothing was sent. Your stop and target stay at IBKR. Try again in a minute.");
     const t0 = await this.update(id, (t) => {
       if (t.status !== "open" && t.status !== "exit_ready") throw new HttpError(409, "There's no open position on this trade.");
       t.status = "closing";
+      t.order!.closingAt = nowIso();
+      t.order!.closeLate = undefined;
+      t.order!.exitId = undefined;
+      t.order!.exitReason = reason;
     });
     const o = t0.order!;
     const m = this.market();
+    const cOID = `${o.cOID}-close-${Date.now().toString(36)}`;
+    let sending = false;
     try {
-      for (const oid of [o.stopId, o.targetId]) if (oid) await m.cancel(oid).catch(() => undefined);
-      let bid = 0;
-      if (o.isOption && t0.plan?.option) {
-        const [oq] = await m.optionQuotes([{ conid: o.conid, expiry: t0.plan.option.expiry, strike: t0.plan.option.strike }], t0.plan.symbol, t0.plan.option.right);
-        bid = oq.bid || oq.last;
+      const gone = await this.cancelExits(o);
+      if (gone.filled) {
+        await this.finish(id, gone.filled.price, gone.filled.why);
+        return this.getTrade(id);
       }
-      const cOID = `${o.cOID}-close`;
-      const [placed] = await m.ib.placeOrders([closeOrderBody(o, o.isOption, bid, cOID)]);
-      const t = await this.update(id, (t) => {
-        t.order!.exitId = placed.orderId;
-        t.order!.exitReason = reason;
-        t.ask = undefined;
-        t.progress.note = "Closing order sent";
-        this.event(t, "order", `Close sent to IBKR (order ${placed.orderId}). ${reason}`);
-      });
-      await this.scheduleSoon(4_000);
-      return t;
+      const left = o.qty - (o.closedQty ?? 0) - gone.soldQty;
+      if (gone.soldQty) await this.bookPartial(id, gone.soldQty, gone.soldValue);
+      let limit = 0;
+      if (o.isOption) {
+        limit = (await this.optionQuote(t0)).bid;
+        if (!(limit > 0)) throw new IbkrError("the option lost its buyers just now");
+      }
+      sending = true;
+      const [placed] = await m.ib.placeOrders([closeOrderBody({ ...o, qty: left }, o.isOption, limit, cOID)]);
+      return await this.closeSent(id, placed.orderId, limit);
     } catch (e) {
-      const t = await this.update(id, (t) => {
-        t.status = "open";
-        this.event(t, "error", `Close failed: ${(e as Error).message}. The stop and target may have been cancelled; check IBKR.`);
+      const msg = (e as Error).message;
+      if (sending) {
+        // The answer may have been lost after IBKR took the order: look before putting a new stop in.
+        const found = await m.ordersByRef(cOID).catch(() => null);
+        if (found?.length) return this.closeSent(id, found[0].id, 0);
+        // Unknown: stay in "closing"; the watch looks again and recovers.
+        if (!found) {
+          const t = await this.update(id, (x) => this.event(x, "error", `Close not confirmed: ${msg}. Checking again at IBKR.`));
+          await this.push(t, "CLOSE NOT CONFIRMED", `${t.plan?.symbol}: ${msg}. Check IBKR now.`, true);
+          return t;
+        }
+      }
+      await this.reprotect(id, msg);
+      throw new HttpError(502, msg);
+    }
+  }
+
+  private async closeSent(id: string, orderId: string, limit: number): Promise<Trade> {
+    const t = await this.update(id, (t) => {
+      t.order!.exitId = orderId;
+      t.ask = undefined;
+      t.progress.note = "Closing order sent";
+      this.event(t, "order", `Close sent to IBKR (order ${orderId}${limit ? `, limit ${limit}` : ""}). ${t.order!.exitReason ?? ""}`);
+    });
+    await this.scheduleSoon(4_000);
+    return t;
+  }
+
+  private bookPartial(id: string, qty: number, value: number) {
+    return this.update(id, (x) => {
+      x.order!.closedQty = (x.order!.closedQty ?? 0) + qty;
+      x.order!.closedValue = (x.order!.closedValue ?? 0) + value;
+      this.event(x, "order", `${qty} already closed at ${r2(value / qty)}.`);
+    });
+  }
+
+  /** Follows a closing order until it fills: an option's limit keeps moving to the current bid. */
+  private async watchClose(t: Trade, open: boolean) {
+    const o = t.order!;
+    const m = this.market();
+    const age = Date.now() - Date.parse(o.closingAt ?? nowIso());
+    if (!o.exitId) {
+      if (age < 90_000) return; // closePosition is still at work
+      const [found] = await m.ordersByRef(`${o.cOID}-close`);
+      if (found) await this.closeSent(t.id, found.id, 0);
+      else await this.reprotect(t.id, "the close was interrupted before an order was sent");
+      return;
+    }
+    const st = await m.orderState(o.exitId);
+    if (st.status === "filled") return this.finish(t.id, st.avgPrice, o.exitReason ?? "Closed");
+    if (st.status === "cancelled" || st.status === "rejected") {
+      if (st.filledQty > 0) await this.bookPartial(t.id, st.filledQty, st.filledQty * st.avgPrice);
+      await this.reprotect(t.id, `the closing order was ${st.status}${st.text ? ` (${st.text})` : ""}`);
+      return;
+    }
+    if (o.isOption && open) {
+      const bid = (await this.optionQuote(t)).bid;
+      const last = await m.orderLimit(o.exitId);
+      if (bid > 0 && last > 0 && r2(bid) !== r2(last)) {
+        const { cOID: _ref, ...body } = closeOrderBody({ ...o, qty: o.qty - (o.closedQty ?? 0) }, true, bid, "");
+        const err = await m.ib.modifyOrder(o.exitId, body).then(() => undefined, (e) => (e as Error).message); // it may have filled meanwhile
+        await this.update(t.id, (x) => this.event(x, "order", err ? `Couldn't move the closing limit to ${bid}: ${err}` : `Closing limit moved ${last} → ${bid} to follow the bid.`));
+      }
+    }
+    if (age > CLOSE_LATE && !o.closeLate) {
+      const tt = await this.update(t.id, (x) => {
+        x.order!.closeLate = true;
+        this.event(x, "alert", "The closing order still hasn't filled. There is no stop while it waits.");
       });
-      await this.push(t, "CLOSE FAILED", `${t.plan?.symbol}: ${(e as Error).message}. Check IBKR now.`, true);
-      throw new HttpError(502, (e as Error).message);
+      await this.push(tt, "CLOSE NOT FILLED YET", `${t.plan?.symbol}: the closing order is still waiting and there is no stop. Check IBKR.`, true);
     }
   }
 
@@ -906,18 +1044,7 @@ export class Desk extends DurableObject<Env> {
       }
       return;
     }
-    if (t.status === "closing" && t.order?.exitId) {
-      const st = await m.orderState(t.order.exitId);
-      if (st.status === "filled") await this.finish(t.id, st.avgPrice, t.order.exitReason ?? "Closed");
-      else if (st.status === "cancelled" || st.status === "rejected") {
-        const tt = await this.update(t.id, (x) => {
-          x.status = "open";
-          this.event(x, "error", `The closing order was ${st.status}. The position is still open without IBKR stop/target. Close it again or check IBKR.`);
-        });
-        await this.push(tt, "CLOSE NOT FILLED", `${plan.symbol}: closing order ${st.status}. Position still open.`, true);
-      }
-      return;
-    }
+    if (t.status === "closing" && t.order) return this.watchClose(t, open);
     if ((t.status === "open" || t.status === "exit_ready") && t.order) {
       for (const [oid, why] of [
         [t.order.stopId, "Stop hit"],
@@ -941,7 +1068,7 @@ export class Desk extends DurableObject<Env> {
     const exitMet = plan.exitSignals.map((c) => conditionMet(c, values));
     let optionMark: number | undefined;
     if (t.order?.isOption && plan.option && (t.status === "open" || t.status === "exit_ready")) {
-      const [oq] = await m.optionQuotes([{ conid: plan.option.conid, expiry: plan.option.expiry, strike: plan.option.strike }], plan.symbol, plan.option.right);
+      const oq = await this.optionQuote(t);
       optionMark = oq.bid > 0 && oq.ask > 0 ? (oq.bid + oq.ask) / 2 : oq.last;
     }
     const long = plan.direction === "long";
@@ -951,7 +1078,11 @@ export class Desk extends DurableObject<Env> {
     let review: Awaited<ReturnType<Analyst["review"]>> | undefined;
     if (t.status === "open" && t.order?.fill && (!t.lastReviewAt || now - new Date(t.lastReviewAt).getTime() > REVIEW_EVERY) && this.env.ANTHROPIC_API_KEY) {
       const a = new Analyst(this.env);
-      review = await a.review(plan, k, spy, t.order.fill, t.order.stop, Math.round((now - new Date(t.order.filledAt ?? now).getTime()) / MIN)).catch(() => undefined);
+      const o = t.order;
+      const option = o.isOption && plan.option ? { label: plan.option.label, qty: o.qty, paid: t.order.fill, now: optionMark || undefined, stop: o.stop, target: o.target } : undefined;
+      review = await a
+        .review(plan, k, spy, { stockEntry: option ? (o.stockAtEntry ?? plan.entry) : t.order.fill, stockStop: option ? plan.stop : o.stop, minutesHeld: Math.round((now - new Date(o.filledAt ?? now).getTime()) / MIN), option })
+        .catch(() => undefined);
       this.recordCost("ai_review", a.spent, t.id, `Review of ${plan.symbol}`);
     }
 
@@ -1007,13 +1138,19 @@ export class Desk extends DurableObject<Env> {
           x.aiNotes.push({ at: nowIso(), text: `${review.action === "hold" ? "Hold" : review.action === "close" ? "Suggests closing" : `Suggests stop → ${review.new_stop}`}: ${review.note}` });
           if (x.aiNotes.length > 50) x.aiNotes.shift();
         }
-        if (x.status === "exit_ready") return;
         const ask = (a: Ask, title: string) => {
           x.status = "exit_ready";
           x.ask = a;
           this.event(x, "alert", a.reason);
           pushMsg = [title, `${a.reason} Tap to decide.`, true];
         };
+        // An option's IBKR stop watches the option's own price; the stock's stop level is watched here. The first break
+        // asks at once, even over another question or after "keep"; later ones follow the usual 30 minutes.
+        if (x.order.isOption && stockStopBroken(plan, k.price) && (!x.order.stockStopAsked || (x.status === "open" && !dismissed))) {
+          x.order.stockStopAsked = true;
+          return ask({ type: "close", reason: `${plan.symbol} is at ${k.price}, through the plan's stop ${plan.stop}. The option's own stop (${x.order.stop}) hasn't been hit yet.`, since: nowIso() }, `STOP LEVEL BROKEN: CLOSE? ${plan.symbol}`);
+        }
+        if (x.status === "exit_ready") return;
         if (now > new Date(plan.holdUntil).getTime()) return ask({ type: "close", reason: `Time stop reached (${new Date(plan.holdUntil).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" })} ET).`, since: nowIso() }, `CLOSE? ${plan.symbol}`);
         if (dismissed) return;
         const fired = plan.exitSignals.filter((_, i) => exitMet[i] === true);
@@ -1041,8 +1178,10 @@ export class Desk extends DurableObject<Env> {
     const t = await this.update(id, (x) => {
       const o = x.order!;
       const sign = o.openSide === "BUY" ? 1 : -1;
-      o.exitFill = exitPrice;
-      x.pnl = r2(sign * (exitPrice - (o.fill ?? exitPrice)) * o.qty * (o.isOption ? 100 : 1));
+      const sold = o.closedQty ?? 0;
+      const avg = sold ? ((o.closedValue ?? 0) + exitPrice * (o.qty - sold)) / o.qty : exitPrice;
+      o.exitFill = sold ? Math.round(avg * 1e4) / 1e4 : exitPrice;
+      x.pnl = r2(sign * (avg - (o.fill ?? avg)) * o.qty * (o.isOption ? 100 : 1));
       x.status = "closed";
       x.closedAt = nowIso();
       x.ask = undefined;

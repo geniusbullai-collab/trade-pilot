@@ -69,7 +69,7 @@ commissions. Entry, bracket, stop fill and target cancellation all worked live a
 Admin tab + learning deployed 2026-12-15 about 15:30 ET, after the owner confirmed the app was idle.
 Still to check: /api/report and /api/learning in the live app; the first AI lessons call is untested.
 
-**Option path review, 2026-12-15 (nothing changed in code yet).** Works on live data: contract choice (NKE, BAC), sizing, real-account
+**Option path review, 2026-12-15 (fixed the same day, see below).** Works on live data: contract choice (NKE, BAC), sizing, real-account
 order previews; a BUY option bracket was accepted and cancelled on PAPER. No real option trade yet. Found by reading the code, to fix
 BEFORE the first one: (1) `review()` gets the option premium as fill/stop but the stock's target and price, so its advice can be
 wrong; (2) `closePosition` cancels stop+target, then sends one limit at the bid; if it doesn't fill nothing reprices or alerts;
@@ -77,3 +77,11 @@ wrong; (2) `closePosition` cancels stop+target, then sends one limit at the bid;
 the stock itself breaks `plan.stop`. IBKR refused a ~US$1,465 SPY call preview (account equity must stay above CAD 2,500).
 Early exit: exit signals (each minute) and Claude reviews (every 30 min) only ASK; only the IBKR stop acts alone. NKE: no exit ask came
 before the stop; its VWAP signal was reached only as the stop was hit.
+
+**Option fixes, 2026-12-15 (all four above; owner chose "fix them", NOT the automatic early exit).** `closePosition`: refuses before
+cancelling anything if the market is closed or there is no bid; waits for IBKR to confirm stop+target are cancelled; then sells;
+`watchClose` moves an option's limit to the bid every ~15 s and alerts after 2 min; `reprotect` puts a new stop in after a failed close.
+`entryBlock` rechecks the stock at go-ahead; `stockStopBroken` asks (never closes by itself) when the stock breaks the plan's stop;
+`reviewPrompt` separates stock and option prices. Tested end to end on PAPER with a BAC call (buy, ask, keep, cancelled close, repriced
+close); the AI review wording only in unit tests. Paper has no live quotes: the test used a local relay (market data GETs to the real
+login, all else to /paper) and `wrangler dev --env-file` (.dev.vars beats --var).

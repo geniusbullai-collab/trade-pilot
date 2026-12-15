@@ -3,12 +3,14 @@ import { atr, ema, rsi, sma, vwap } from "../src/analysis/indicators";
 import { conditionMet, relativeVolume, type LiveValues } from "../src/analysis/kpis";
 import { ruleScore } from "../src/analysis/screen";
 import { num } from "../src/ibkr/market";
-import { holdUntil, nyEpoch, requestWarnings, sizePlan, staleReason, tradingDays, validUntil, widenMaxEntry } from "../src/planner";
+import { entryBlock, holdUntil, nyEpoch, requestWarnings, sizePlan, staleReason, stockStopBroken, tradingDays, validUntil, widenMaxEntry } from "../src/planner";
 import { bracketOrders, bracketSpec, closeOrderBody } from "../src/orders";
 import { marketOpen, nyClock } from "../src/market-hours";
 import { addDays, periodDays, periodInstants, summarize, type CostRow, type TradeRow } from "../src/journal";
 import { replayPlan, trackRecord, trackRecordText, type Outcome } from "../src/learning";
-import type { RawPlan } from "../src/ai/analyst";
+import { reviewPrompt, type RawPlan } from "../src/ai/analyst";
+import type { Kpis } from "../src/analysis/kpis";
+import type { Plan } from "../src/types";
 import type { Bar } from "../src/ibkr/market";
 
 const bar = (t: number, c: number, v = 100, spread = 1): Bar => ({ t, o: c, h: c + spread, l: c - spread, c, v });
@@ -234,5 +236,32 @@ describe("orders", () => {
     const os = bracketSpec(opt, 1, 3.1, 2, "o");
     expect(os).toMatchObject({ conid: 9, openSide: "BUY", stop: 2, target: 5.5 });
     expect(closeOrderBody({ conid: 9, qty: 2, openSide: "BUY" }, true, 2.95, "z")).toMatchObject({ side: "SELL", orderType: "LMT", price: 2.95 });
+  });
+});
+
+describe("managing an option trade", () => {
+  const put = { symbol: "NKE", direction: "short", instrument: "option", setup: "Breakdown", thesis: "Weak.", entry: 33.75, maxEntry: 33.56, stop: 33.95, target: 32.85, holdUntil: "2026-12-15T20:50:00.000Z" } as Plan;
+  const call = { ...put, direction: "long", maxEntry: 33.9, stop: 33.5, target: 35 } as Plan;
+  it("rechecks the stock price at the go-ahead", () => {
+    expect(entryBlock(put, 33.7)).toBeUndefined();
+    expect(entryBlock(put, 33.5)).toMatch(/not chasing/);
+    expect(entryBlock(put, 33.95)).toMatch(/through the stop/);
+    expect(entryBlock(call, 33.95)).toMatch(/not chasing/);
+    expect(entryBlock(call, 33.5)).toMatch(/through the stop/);
+    expect(entryBlock(call, 0)).toMatch(/no live price/);
+  });
+  it("sees the stock break the plan's stop, on the right side", () => {
+    expect([33.94, 33.95, 34.2].map((p) => stockStopBroken(put, p))).toEqual([false, true, true]);
+    expect([33.51, 33.5, 33].map((p) => stockStopBroken(call, p))).toEqual([false, true, true]);
+    expect(stockStopBroken(call, 0)).toBe(false);
+  });
+  it("keeps option premiums and stock prices apart in the AI review", () => {
+    const k = { symbol: "NKE", price: 33.6 } as Kpis;
+    const text = reviewPrompt(put, k, undefined, { stockEntry: 33.7, stockStop: 33.95, minutesHeld: 30, option: { label: "NKE 12/24/26 34.5P", qty: 1, paid: 1.79, now: 1.85, stop: 1.56, target: 2.35 } });
+    expect(text).toContain("with the STOCK at 33.7");
+    expect(text).toContain("STOCK levels: stop 33.95, target 32.85");
+    expect(text).toContain("paid 1.79, now 1.85, stop order at 1.56, take-profit at 2.35");
+    expect(text).not.toContain("move_stop (");
+    expect(reviewPrompt(put, k, undefined, { stockEntry: 33.7, stockStop: 33.95, minutesHeld: 30 })).toContain("move_stop (");
   });
 });

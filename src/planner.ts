@@ -61,6 +61,18 @@ export function staleReason(plan: Plan, price: number, now = Date.now()): string
   return undefined;
 }
 
+/** Last look at the stock before an order goes out (stock and option plans alike): why not to send it, or undefined. */
+export function entryBlock(plan: Plan, px: number): string | undefined {
+  const long = plan.direction === "long";
+  if (!(px > 0)) return `${plan.symbol} has no live price; not sending.`;
+  if (long ? px > plan.maxEntry : px < plan.maxEntry) return `Price ${px} has run past the plan's limit ${plan.maxEntry}; not chasing.`;
+  if (long ? px <= plan.stop : px >= plan.stop) return `Price ${px} is already through the stop ${plan.stop}.`;
+  return undefined;
+}
+
+/** Has the stock itself reached the plan's stop level? */
+export const stockStopBroken = (plan: Plan, px: number): boolean => px > 0 && (plan.direction === "long" ? px <= plan.stop : px >= plan.stop);
+
 /** Widest price the entry may chase to: up to 0.15 ATR past the entry, but never where reward:risk drops under the
  *  level's minimum, nor (stock) past the budget. Never narrower than what Claude asked for. */
 export function widenMaxEntry(long: boolean, entry: number, maxEntry: number, stop: number, target: number, minRR: number, atr: number, priceCap = Infinity): number {

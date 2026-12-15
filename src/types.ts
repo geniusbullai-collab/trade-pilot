@@ -148,6 +148,12 @@ export interface Trade {
     exitReason?: string;
     stop: number;
     target: number;
+    stockAtEntry?: number; // the stock's price when an option order was sent (fill is the option's price)
+    closingAt?: string;
+    closeLate?: boolean; // the trader was told the close is taking long
+    closedQty?: number; // already sold by a partly filled exit, and for how much in total
+    closedValue?: number;
+    stockStopAsked?: boolean; // option: the trader was asked after the stock broke the plan's stop
   };
   optionMark?: number;
   dismissedUntil?: string;

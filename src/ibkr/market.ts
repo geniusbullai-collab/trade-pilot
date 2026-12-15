@@ -291,9 +291,27 @@ export class Market {
     return { id: orderId, status, filledQty: filled, avgPrice: z(num(r.avg_price ?? r.average_price)), text: r.text };
   }
 
+  /** The limit price an order carries right now (0 when IBKR doesn't say). */
+  async orderLimit(orderId: string): Promise<number> {
+    const r = await this.ib.request<{ limit_price?: string | number; price?: string | number }>("GET", `/iserver/account/order/status/${orderId}`);
+    return z(num(r.limit_price ?? r.price));
+  }
+
   async cancel(orderId: string) {
     const id = await this.ib.accountId();
     await this.ib.request("DELETE", `/iserver/account/${id}/order/${orderId}`);
+  }
+
+  /** Today's orders whose reference starts with `ref` (the gateway fills this list on the second request). */
+  async ordersByRef(ref: string): Promise<{ id: string; ref: string }[]> {
+    type Rows = { orders?: { orderId?: number | string; order_ref?: string }[]; snapshot?: boolean };
+    let res = await this.ib.request<Rows>("GET", "/iserver/account/orders", { query: { force: true } });
+    for (let i = 0; i < 3 && (i === 0 || !res.snapshot); i++) {
+      await new Promise((r) => setTimeout(r, 1_000));
+      res = await this.ib.request<Rows>("GET", "/iserver/account/orders");
+    }
+    if (!res.snapshot) throw new IbkrError("IBKR didn't return its order list.");
+    return (res.orders ?? []).filter((o) => o.orderId && o.order_ref?.startsWith(ref)).map((o) => ({ id: String(o.orderId), ref: o.order_ref! }));
   }
 
   /** Fills of the last 7 days (IBKR keeps no more here), with what each cost in commission. */

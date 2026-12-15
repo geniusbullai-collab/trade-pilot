@@ -82,6 +82,24 @@ export type RawPlan = z.infer<typeof PlanZ>;
 const fmtK = (k: Kpis) =>
   `${k.symbol}: price ${k.price}, chg ${k.changePct}%, gap ${k.gapPct}%, VWAP ${k.vwap} (${k.vwapDistPct}%), RSI 5m ${k.rsi5m} / 1d ${k.rsi1d}, EMA9-21 5m ${k.emaTrend5mPct}%, SMA20/50/200 ${k.sma20}/${k.sma50}/${k.sma200}, trend ${k.trend1d}, ATR ${k.atr1d} (${k.atrPct}%), relVol ${k.relVolume}x, MACD hist ${k.macdHist1d}, support ${k.support} (-${k.distSupportPct}%), resistance ${k.resistance} (+${k.distResistancePct}%), day range ${k.dayLow}-${k.dayHigh} (pos ${k.dayRangePos}), 52w ${k.low52}-${k.high52}, 5d ${k.ret5dPct}%, 20d ${k.ret20dPct}%, $vol ${k.avgDollarVolM}M/day, mcap ${k.marketCapB}B, P/E ${k.pe}`;
 
+export interface OpenPosition {
+  stockEntry: number; // the stock's price at entry, also for an option
+  stockStop: number;
+  minutesHeld: number;
+  option?: { label: string; qty: number; paid: number; now?: number; stop: number; target: number };
+}
+
+/** What Claude sees when it reviews an open trade. Stock prices and option premiums are kept apart by name. */
+export function reviewPrompt(plan: Plan, k: Kpis, spy: Kpis | undefined, pos: OpenPosition): string {
+  const o = pos.option;
+  return `Trade: ${plan.direction} ${plan.symbol} (${plan.setup})${o ? `, held through a bought option: ${o.qty} x ${o.label}` : ""}. Entered ${pos.minutesHeld} minutes ago with the STOCK at ${pos.stockEntry}.
+STOCK levels: stop ${pos.stockStop}, target ${plan.target}. Time stop ${plan.holdUntil}.${o ? `\nOPTION premium per share (never compare these with the stock levels): paid ${o.paid}, now ${o.now ?? "unknown"}, stop order at ${o.stop}, take-profit at ${o.target}. Time decay works against this position.` : ""}
+Thesis: ${plan.thesis}
+Now: ${fmtK(k)}
+Market: ${spy ? fmtK(spy) : "n/a"}
+Answer: action hold | ${o ? "" : "move_stop (give new_stop, e.g. to breakeven once well in profit) | "}close (thesis broken or the move is done); note: one or two sentences for the trader.${o ? " Moving the stop is not available for options: answer hold or close, new_stop null." : ""}`;
+}
+
 export class Analyst {
   private client: Anthropic;
   private model: string;
@@ -216,7 +234,7 @@ Write thesis, market_fit and fundamentals in at most 35 words each; risks as 2-3
   }
 
   /** A look at an open trade: hold, tighten the stop, or suggest closing. */
-  async review(plan: Plan, k: Kpis, spy: Kpis | undefined, fill: number, currentStop: number, minutesHeld: number): Promise<z.infer<typeof ReviewZ>> {
+  async review(plan: Plan, k: Kpis, spy: Kpis | undefined, pos: OpenPosition): Promise<z.infer<typeof ReviewZ>> {
     const res = await this.client.beta.messages.parse({
       model: this.model,
       max_tokens: 4000,
@@ -224,19 +242,11 @@ Write thesis, market_fit and fundamentals in at most 35 words each; risks as 2-3
       fallbacks: "default",
       output_config: { effort: "medium", format: betaZodOutputFormat(ReviewZ) },
       system: "You manage an open short-term trade for a trader who confirms every action. Be calm: suggest a change only when the chart or the market clearly argues for it. Never widen a stop. A moved stop must stay on the protective side of price (below for long, above for short) with at least half an ATR of room.",
-      messages: [
-        {
-          role: "user",
-          content: `Trade: ${plan.direction} ${plan.symbol} (${plan.setup}). Filled at ${fill}, ${minutesHeld} minutes ago. Current stop ${currentStop}, target ${plan.target}, time stop ${plan.holdUntil}.
-Thesis: ${plan.thesis}
-Now: ${fmtK(k)}
-Market: ${spy ? fmtK(spy) : "n/a"}
-Answer: action hold | move_stop (give new_stop, e.g. to breakeven once well in profit) | close (thesis broken or the move is done); note: one or two sentences for the trader.`,
-        },
-      ],
+      messages: [{ role: "user", content: reviewPrompt(plan, k, spy, pos) }],
     });
     this.spent += usageCost(res.usage);
     if (!res.parsed_output) return { action: "hold", new_stop: null, note: "Review unavailable." };
+    if (pos.option && res.parsed_output.action === "move_stop") return { ...res.parsed_output, action: "hold", new_stop: null };
     return res.parsed_output;
   }
 }
