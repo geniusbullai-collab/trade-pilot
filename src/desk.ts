@@ -7,9 +7,9 @@ import Anthropic from "@anthropic-ai/sdk";
 import { IbkrClient, IbkrError } from "./ibkr/client";
 import { Market, type Account, type Bar, type Quote } from "./ibkr/market";
 import { computeKpis, conditionMet, liveValues, type Kpis } from "./analysis/kpis";
-import { scanMarket } from "./analysis/screen";
+import { kpisFor, moodOf, scanMarket } from "./analysis/screen";
 import { Analyst } from "./ai/analyst";
-import { attachOption, sizePlan, validUntil } from "./planner";
+import { attachOption, requestWarnings, sizePlan, staleReason } from "./planner";
 import { bracketOrders, bracketSpec, closeOrderBody, stopOrderBody } from "./orders";
 import { makeNotifier } from "./notify";
 import { marketOpen, marketStatusText, nyClock } from "./market-hours";
@@ -224,6 +224,21 @@ export class Desk extends DurableObject<Env> {
     return t;
   }
 
+  /** A free look before a paid scan: does this request have a fair chance right now? No AI involved. */
+  async precheck(req: TradeRequest): Promise<{ warnings: string[]; market?: string }> {
+    if (!RISK[req.risk]) throw new HttpError(400, "Pick a risk level.");
+    const warnings = requestWarnings(req);
+    if (!marketOpen()) warnings.push("The market is closed, so prices are from the last session and no entry can trigger until it opens.");
+    const m = this.market();
+    const quotes = await m.quotes(["SPY", "QQQ"]);
+    const [spy, qqq] = await Promise.all(["SPY", "QQQ"].map((s) => kpisFor(m, s, quotes[s]).catch(() => undefined)));
+    if (!spy) throw new HttpError(502, "No live market data right now.");
+    const mood = moodOf(spy, qqq);
+    if (RISK[req.risk].allowShort === false && req.instruments === "stocks" && (mood === "risk-off" || (spy.vwapDistPct < 0 && spy.emaTrend5mPct < 0)))
+      warnings.push("The market is weak and Low risk can only buy, so this scan will probably end in \"no trade\".");
+    return { warnings, market: `Market mood ${mood}. SPY ${spy.price} (${spy.changePct}% today), ${spy.vwapDistPct >= 0 ? "above" : "below"} VWAP.` };
+  }
+
   /** Operator check: does each key work? Costs nothing (token count, Pushover user validation, IBKR read). */
   async checkKeys() {
     const out: Record<string, string> = {};
@@ -375,12 +390,12 @@ export class Desk extends DurableObject<Env> {
       await step(0, "Reading the market");
       let stage = 0;
       const scan = await scanMarket(m, req, (note) => step(stage++ < 1 ? 0 : 1, note));
-      await step(2, `Ranked ${scan.candidates.length} of ${scan.scanned} names by chart and KPIs`);
+      await step(2, `Ranked ${scan.candidates.length} of ${scan.scanned} names by chart and KPIs${scan.tooDear ? ` (${scan.tooDear} cost more than the budget)` : ""}`);
       if (!scan.candidates.length) {
         await this.update(id, (t) => {
           t.status = "no_trade";
           t.market = scan.market;
-          t.progress.note = "Nothing passed the filters for this risk level right now.";
+          t.progress.note = `Nothing passed the filters for this risk level right now.${scan.tooDear ? ` ${scan.tooDear} names cost more per share than your budget.` : ""}`;
         });
         return;
       }
@@ -393,7 +408,7 @@ export class Desk extends DurableObject<Env> {
       });
       await step(4, "Claude is shortlisting the best 5 and writing the plans");
       const out = await analyst.shortlist(req, market, scan.candidates, research.notes);
-      let plans = out.shortlist.slice(0, 5).map((raw) => sizePlan(raw, req));
+      let plans = out.shortlist.slice(0, 5).map((raw) => sizePlan(raw, req, Date.now(), scan.candidates.find((c) => c.symbol === raw.symbol.toUpperCase())?.atr1d));
       let pick = Math.min(Math.max(0, Math.round(out.pick_index)), Math.max(0, plans.length - 1));
       // The pick must pass every check; otherwise the next one that does.
       if (plans[pick]?.problems.length) {
@@ -448,9 +463,9 @@ export class Desk extends DurableObject<Env> {
       await this.market().releaseLines();
     }
     if (plan.problems.length) throw new HttpError(400, `This plan can't be traded: ${plan.problems.join(" ")}`);
-    if (new Date(plan.validUntil).getTime() < Date.now()) {
-      plan = { ...plan, validUntil: validUntil(120) };
-    }
+    // The shortlist may be many minutes old: check it against the live price before watching it.
+    const stale = staleReason(plan, (await this.market().quote(plan.symbol)).last);
+    if (stale) throw new HttpError(409, stale);
     const fixed = plan;
     const t = await this.update(id, (t) => {
       t.plan = fixed;
@@ -614,7 +629,8 @@ export class Desk extends DurableObject<Env> {
     const still = this.active();
     if (still.length) {
       const busy = still.some((t) => ["working", "closing", "ordering"].includes(t.status));
-      await this.ctx.storage.setAlarm(Date.now() + (open ? (busy ? 15_000 : MIN) : 10 * MIN));
+      const armed = still.some((t) => t.status === "armed" || t.status === "entry_ready");
+      await this.ctx.storage.setAlarm(Date.now() + (open ? (busy ? 15_000 : armed ? 30_000 : MIN) : 10 * MIN));
     }
   }
 

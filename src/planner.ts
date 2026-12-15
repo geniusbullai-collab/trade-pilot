@@ -1,6 +1,7 @@
 // Turns Claude's raw plans into checked, sized plans. Every number the trader sees was computed or verified here.
 
 import type { RawPlan } from "./ai/analyst";
+import type { Condition } from "./analysis/kpis";
 import type { Market } from "./ibkr/market";
 import { closeMinutes, isTradingDay, nyClock, OPEN_MIN } from "./market-hours";
 import { RISK, type OptionPick, type Plan, type TradeRequest } from "./types";
@@ -49,25 +50,60 @@ export function holdUntil(holdDays: number, now = Date.now()): string {
   return new Date(nyEpoch(day, closeMinutes(c) - 10)).toISOString();
 }
 
-export function sizePlan(raw: RawPlan, req: TradeRequest, now = Date.now()): Plan {
+/** Why a plan can no longer be approved at this price, or undefined when it is still good. */
+export function staleReason(plan: Plan, price: number, now = Date.now()): string | undefined {
+  const long = plan.direction === "long";
+  if (now > new Date(plan.validUntil).getTime()) return "This plan is out of date: its waiting time has run out. Scan again.";
+  if (!(price > 0)) return "This plan can't be checked: there is no live price right now. Try again in a minute.";
+  if (long ? price <= plan.invalidation : price >= plan.invalidation) return `This plan is out of date: ${plan.symbol} is at ${price}, already past the cancel level ${plan.invalidation}. Scan again.`;
+  if (long ? price <= plan.stop : price >= plan.stop) return `This plan is out of date: ${plan.symbol} is at ${price}, already past the stop ${plan.stop}. Scan again.`;
+  if (long ? price >= plan.target : price <= plan.target) return `This plan is out of date: ${plan.symbol} is at ${price}, already at the target ${plan.target}. Scan again.`;
+  return undefined;
+}
+
+/** Widest price the entry may chase to: up to 0.15 ATR past the entry, but never where reward:risk drops under the
+ *  level's minimum, nor (stock) past the budget. Never narrower than what Claude asked for. */
+export function widenMaxEntry(long: boolean, entry: number, maxEntry: number, stop: number, target: number, minRR: number, atr: number, priceCap = Infinity): number {
+  if (!(atr > 0)) return maxEntry;
+  const rrLimit = (target + minRR * stop) / (1 + minRR); // where reward:risk equals minRR
+  const wide = long ? Math.min(entry + 0.15 * atr, rrLimit, priceCap) : Math.max(entry - 0.15 * atr, rrLimit);
+  return long ? Math.max(maxEntry, Math.floor(wide * 100) / 100) : Math.min(maxEntry, Math.ceil(wide * 100) / 100);
+}
+
+/** A price band in the entry conditions must not be tighter than the price the order itself may pay. */
+function alignPriceBand(conds: Condition[], long: boolean, maxEntry: number): Condition[] {
+  return conds.map((c) => {
+    if (c.kpi !== "price" || c.op !== "between" || c.value2 == null) return c;
+    const lo = Math.min(c.value, c.value2);
+    const hi = Math.max(c.value, c.value2);
+    const a = long ? lo : Math.min(lo, maxEntry);
+    const b = long ? Math.max(hi, maxEntry) : hi;
+    return a === lo && b === hi ? c : { ...c, value: a, value2: b, label: `Price between ${a} and ${b}` };
+  });
+}
+
+/** atr: the symbol's daily ATR, used to give the entry a workable width. */
+export function sizePlan(raw: RawPlan, req: TradeRequest, now = Date.now(), atr = NaN): Plan {
   const p = RISK[req.risk];
   const long = raw.direction === "long";
   const problems: string[] = [];
+  if (req.instruments === "stocks" && raw.instrument === "option") raw.instrument = "stock";
+  if (req.instruments === "options") raw.instrument = "option";
   const entry = r2(raw.entry);
   let maxEntry = r2(raw.max_entry);
   if (long ? maxEntry < entry : maxEntry > entry) maxEntry = entry;
   const stop = r2(raw.stop);
   const target = r2(raw.target);
   if (long ? !(stop < entry && entry < target) : !(target < entry && entry < stop)) problems.push("Stop and target are on the wrong sides of the entry.");
+  else maxEntry = widenMaxEntry(long, entry, maxEntry, stop, target, p.minRR, atr, raw.instrument === "stock" ? req.budget : Infinity);
   if (!p.allowShort && !long && raw.instrument === "stock") problems.push(`Short selling is off at ${p.label} risk.`);
-  if (req.instruments === "stocks" && raw.instrument === "option") raw.instrument = "stock";
-  if (req.instruments === "options") raw.instrument = "option";
   const riskPer = Math.abs(maxEntry - stop);
   const rewardPer = Math.abs(target - entry);
   const rr = Math.abs(entry - stop) > 0 ? rewardPer / Math.abs(entry - stop) : 0;
   if (rr < p.minRR - 0.05) problems.push(`Reward:risk ${rr.toFixed(2)} is under ${p.minRR} for ${p.label} risk.`);
   const lossCap = (req.budget * p.lossPctOfBudget) / 100;
-  const quantity = riskPer > 0 ? Math.floor(Math.min(req.budget / maxEntry, lossCap / riskPer)) : 0;
+  // An option idea is sized in contracts by attachOption; until then it has no size (shares would be misleading).
+  const quantity = raw.instrument === "stock" && riskPer > 0 ? Math.floor(Math.min(req.budget / maxEntry, lossCap / riskPer)) : 0;
   if (raw.instrument === "stock" && quantity < 1) problems.push("The budget is too small for this stop distance.");
   const hold = req.horizon === "intraday" ? 0 : Math.min(5, Math.max(1, Math.round(raw.hold_days)));
   return {
@@ -88,7 +124,7 @@ export function sizePlan(raw: RawPlan, req: TradeRequest, now = Date.now()): Pla
     invalidation: r2(raw.invalidation),
     validUntil: validUntil(Math.min(390, Math.max(15, raw.valid_minutes)), now),
     holdUntil: holdUntil(hold, now),
-    entryConditions: raw.entry_conditions,
+    entryConditions: alignPriceBand(raw.entry_conditions, long, maxEntry),
     exitSignals: raw.exit_signals,
     quantity,
     cost: r2(quantity * entry),
@@ -156,4 +192,15 @@ export async function attachOption(m: Market, plan: Plan, req: TradeRequest, hol
     potentialProfit: r2(quantity * (targetPremium - mid) * 100),
     problems,
   };
+}
+
+/** Problems with the request itself that make a scan unlikely to produce a tradable plan. */
+export function requestWarnings(req: TradeRequest): string[] {
+  const out: string[] = [];
+  if (req.instruments !== "options") return out;
+  const p = RISK[req.risk];
+  const cap = (req.budget * p.lossPctOfBudget) / 100;
+  const room = cap / 55; // one contract moves about US$55 per US$1 of stock at 0.55 delta
+  if (room < 1) out.push(`This allows a loss of US$${cap.toFixed(0)}, so one contract's stop would sit only about US$${room.toFixed(2)} away on the stock. Options usually need a budget of about US$${Math.ceil(5500 / p.lossPctOfBudget / 100) * 100} at ${p.label} risk.`);
+  return out;
 }

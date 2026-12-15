@@ -39,3 +39,16 @@ the phone, runs Check connections + test alert, then a first small real scan dur
 added the app to the Home Screen. Pushover failed at first: the "Trade Pilot" Pushover application had never been
 created; owner created it and stored its token. Check connections: all green (Anthropic, Pushover, IBKR, Access).
 Next: first real scan on the next trading day after 9:45 ET — small budget, Low risk, Stocks/ETFs, Intraday.
+
+**First live session 2026-12-15 (reviewed from the app's records):** 7 scans, US$4.76 of AI, no orders sent, no errors.
+4 "no trade", 3 approved plans (DIS twice, AMZN) cancelled at their invalidation level before entry. SPY fell ~700 to
+692 and Low risk is long only, so staying out was right. Fixed and deployed the same day (version e13aa313), without
+loosening loss or reward:risk limits:
+1. Approve rechecks the live price and refuses out-of-date plans (`staleReason`); it no longer extends expired ones.
+2. Entry width: `widenMaxEntry` (up to 0.15 ATR, only while reward:risk and budget hold), price bands aligned to it,
+   prompt asks for the same, armed plans checked every 30 s instead of 60 s.
+3. Stocks-only scans skip names dearer than the budget. Option ideas show no size until a contract is attached.
+4. Free `/api/precheck` before every scan: warns on Low risk in a weak market, tiny option budgets, closed market.
+NOT yet exercised: a paid scan on the new code, a go-ahead, a real order. The seven-scan day is no evidence of an edge.
+Local run needs `ACCESS_AUD=""` in .dev.vars (set) to skip sign-in. Right after a deploy the Desk can run old code for
+a few seconds (RPC "does not implement"). Records can be read from the signed-in app in the browser pane.

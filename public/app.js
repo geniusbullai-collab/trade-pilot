@@ -219,12 +219,13 @@ async function viewNew() {
   const ov = state.overview || (await api("/api/overview"));
   setTopbar(ov);
   const form = { budget: Math.min(2000, Math.floor(ov.account?.usdCash || 1000) || 1000), risk: "medium", instruments: "stocks", horizon: "intraday" };
+  let warn = null; // result of the free pre-scan check, when it has something to say
   const avail = ov.account ? Math.max(0, Math.floor(ov.account.netLiqUsd)) : 0;
   const draw = () => {
     const r = RISKS[form.risk];
     const seg = (key, opts, cols) =>
-      h("div", { class: `seg c${cols}` }, opts.map(([v, label, sub]) => h("button", { class: (form[key] === v ? "on " : "") + (key === "risk" ? "r-" + v : ""), onclick: () => { form[key] = v; draw(); } }, h("b", {}, label), sub ? h("small", {}, sub) : null)));
-    const input = h("input", { type: "number", inputmode: "decimal", min: "100", step: "50", value: form.budget, oninput: (e) => { form.budget = Number(e.target.value) || 0; sum.textContent = summary(); } });
+      h("div", { class: `seg c${cols}` }, opts.map(([v, label, sub]) => h("button", { class: (form[key] === v ? "on " : "") + (key === "risk" ? "r-" + v : ""), onclick: () => { form[key] = v; warn = null; draw(); } }, h("b", {}, label), sub ? h("small", {}, sub) : null)));
+    const input = h("input", { type: "number", inputmode: "decimal", min: "100", step: "50", value: form.budget, oninput: (e) => { form.budget = Number(e.target.value) || 0; sum.textContent = summary(); }, onchange: () => { if (warn) { warn = null; draw(); } } });
     const summary = () => `Most this trade can lose: ${money((form.budget * r.loss) / 100)} (${r.loss}% of budget). Needs at least ${r.rr}× reward for the risk.`;
     const sum = h("div", { class: "summary-box" }, summary());
     show(
@@ -232,24 +233,36 @@ async function viewNew() {
       h(
         "div",
         { class: "card" },
-        h("div", { class: "field" }, h("label", {}, "Budget for this trade (US$)"), h("div", { class: "money" }, h("span", {}, "$"), input), h("div", { class: "chips" }, [500, 1000, 2000, 5000].map((v) => h("button", { class: "chip", onclick: () => { form.budget = v; draw(); } }, money(v))), avail ? h("span", { class: "chip muted" }, `Account ${money(avail)}`) : null)),
+        h("div", { class: "field" }, h("label", {}, "Budget for this trade (US$)"), h("div", { class: "money" }, h("span", {}, "$"), input), h("div", { class: "chips" }, [500, 1000, 2000, 5000].map((v) => h("button", { class: "chip", onclick: () => { form.budget = v; warn = null; draw(); } }, money(v))), avail ? h("span", { class: "chip muted" }, `Account ${money(avail)}`) : null)),
         h("div", { class: "field" }, h("label", {}, "Risk level"), seg("risk", Object.entries(RISKS).map(([k, v]) => [k, v.label, `max loss ${v.loss}%`]), 3), h("div", { class: "small muted", style: "margin-top:6px" }, r.note)),
         h("div", { class: "field" }, h("label", {}, "Instruments"), seg("instruments", [["stocks", "Stocks/ETFs"], ["options", "Options"], ["both", "Both"]], 3)),
         h("div", { class: "field" }, h("label", {}, "Holding time"), seg("horizon", [["intraday", "Intraday", "flat by the close"], ["swing", "1–5 days", "swing"]], 2)),
         sum,
       ),
       h("div", { class: "small muted", style: "margin:0 6px 14px" }, "The AI scans the market, shortlists 5 trades and picks one with a full plan. Nothing is ordered until you approve the plan and then confirm the entry."),
-      h("button", { class: "btn primary fab", onclick: start }, "Scan the market"),
+      warn ? h("div", { class: "banner" }, h("b", {}, "Before you pay for a scan"), ...warn.warnings.map((w) => h("div", { style: "margin-top:6px" }, w)), warn.market ? h("div", { class: "small muted", style: "margin-top:6px" }, warn.market) : null) : null,
+      h("button", { class: "btn primary fab", onclick: start }, warn ? "Scan anyway (about $0.70)" : "Scan the market"),
     );
   };
   async function start(e) {
-    e.target.disabled = true;
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
+      if (!warn) {
+        btn.textContent = "Checking the market (free)…";
+        const r = await api("/api/precheck", { body: form }).catch((err) => ({ warnings: [`The free check failed: ${err.message}`] }));
+        if (r.warnings.length) {
+          warn = r;
+          draw();
+          return;
+        }
+      }
       const t = await api("/api/trades", { body: form });
       location.hash = `#/trade/${t.id}`;
     } catch (err) {
       toast(err.message, true);
-      e.target.disabled = false;
+      btn.disabled = false;
+      btn.textContent = "Scan the market";
     }
   }
   draw();
@@ -302,6 +315,8 @@ function scanView(t) {
 
 async function rescan(t) {
   try {
+    const r = await api("/api/precheck", { body: t.request }).catch((err) => ({ warnings: [`The free check failed: ${err.message}`] }));
+    if (r.warnings.length && !confirm(`${r.warnings.join("\n\n")}\n\nScan anyway (about $0.70)?`)) return;
     const n = await api("/api/trades", { body: t.request });
     location.hash = `#/trade/${n.id}`;
   } catch (e) {
@@ -360,7 +375,7 @@ function proposalView(t) {
           { class: "idea" + (i === state.sel ? " sel" : "") + (i === t.pick ? " pick" : "") + (p.problems.length ? " bad" : ""), onclick: () => { state.sel = i; renderTrade(t); } },
           h("div", { class: "row" }, h("div", {}, h("div", { class: "sym" }, p.symbol), h("span", { class: "badge " + p.direction }, p.direction), " ", h("span", { class: "small muted" }, p.instrument)), scoreRing(p.score)),
           h("div", { class: "setup" }, p.setup),
-          h("div", { class: "row small" }, h("span", {}, `R:R ${p.rr}`), h("span", { class: "red" }, money(-p.maxLoss)), h("span", { class: "green" }, money(p.potentialProfit))),
+          h("div", { class: "row small" }, h("span", {}, `R:R ${p.rr}`), ...(unsized(p) ? [h("span", { class: "muted" }, "not sized yet")] : [h("span", { class: "red" }, money(-p.maxLoss)), h("span", { class: "green" }, money(p.potentialProfit))])),
           p.problems.length ? h("div", { class: "small red", style: "margin-top:4px" }, "⚠ " + p.problems[0]) : null,
         ),
       ),
@@ -384,6 +399,9 @@ function proposalView(t) {
   return out;
 }
 
+// An option idea gets its contract and size only when it is the pick or is approved.
+const unsized = (p) => p.instrument === "option" && !p.option;
+
 function planCard(p) {
   const opt = p.instrument === "option" && p.option;
   const unit = opt ? "contracts" : "shares";
@@ -396,12 +414,12 @@ function planCard(p) {
       "div",
       { class: "levels" },
       h("div", { class: "level entry" }, h("div", { class: "k" }, p.direction === "long" ? "Buy at" : "Sell short at"), h("div", { class: "v" }, px(p.entry)), h("div", { class: "small muted" }, `chase to ${px(p.maxEntry)}`)),
-      h("div", { class: "level qty" }, h("div", { class: "k" }, "Size"), h("div", { class: "v" }, `${p.quantity} ${unit}`), h("div", { class: "small muted" }, `≈ ${money(p.cost)}`)),
-      h("div", { class: "level stop" }, h("div", { class: "k" }, "Stop loss"), h("div", { class: "v" }, px(p.stop)), h("div", { class: "small red" }, `risk ${money(p.maxLoss)}`)),
-      h("div", { class: "level target" }, h("div", { class: "k" }, "Take profit"), h("div", { class: "v" }, px(p.target)), h("div", { class: "small green" }, `gain ${money(p.potentialProfit)}`)),
+      h("div", { class: "level qty" }, h("div", { class: "k" }, "Size"), h("div", { class: "v" }, unsized(p) ? "—" : `${p.quantity} ${unit}`), h("div", { class: "small muted" }, unsized(p) ? "contract chosen on approval" : `≈ ${money(p.cost)}`)),
+      h("div", { class: "level stop" }, h("div", { class: "k" }, "Stop loss"), h("div", { class: "v" }, px(p.stop)), h("div", { class: "small red" }, unsized(p) ? "" : `risk ${money(p.maxLoss)}`)),
+      h("div", { class: "level target" }, h("div", { class: "k" }, "Take profit"), h("div", { class: "v" }, px(p.target)), h("div", { class: "small green" }, unsized(p) ? "" : `gain ${money(p.potentialProfit)}`)),
     ),
     opt ? h("div", { class: "summary-box", style: "margin-top:10px" }, h("b", {}, `Option: ${p.option.label}`), h("div", { class: "small muted" }, `Buy at ~${px(p.option.premium)} (Δ ${p.option.delta}); stop ${px(p.option.stopPremium)}, take profit ${px(p.option.targetPremium)} on the option price. Stock levels above trigger the plan.`)) : null,
-    h("div", { class: "rr" }, h("div", { class: "row small muted", style: "margin-bottom:4px" }, h("span", {}, "Risk"), h("span", {}, `Reward:risk ${p.rr}`), h("span", {}, "Reward")), h("div", { class: "bars" }, h("div", { class: "loss", style: `width:${(p.maxLoss / total) * 100}%` }, money(p.maxLoss)), h("div", { class: "gain", style: `width:${(p.potentialProfit / total) * 100}%` }, money(p.potentialProfit)))),
+    unsized(p) ? null : h("div", { class: "rr" }, h("div", { class: "row small muted", style: "margin-bottom:4px" }, h("span", {}, "Risk"), h("span", {}, `Reward:risk ${p.rr}`), h("span", {}, "Reward")), h("div", { class: "bars" }, h("div", { class: "loss", style: `width:${(p.maxLoss / total) * 100}%` }, money(p.maxLoss)), h("div", { class: "gain", style: `width:${(p.potentialProfit / total) * 100}%` }, money(p.potentialProfit)))),
     h("div", { class: "small muted", style: "margin-top:8px" }, `Plan cancels if price trades ${p.direction === "long" ? "below" : "above"} ${px(p.invalidation)} before entry.`),
     p.problems.length ? h("div", { class: "banner red", style: "margin:10px 0 0" }, p.problems.join(" ")) : null,
   );

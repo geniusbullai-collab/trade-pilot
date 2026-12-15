@@ -3,7 +3,7 @@ import { atr, ema, rsi, sma, vwap } from "../src/analysis/indicators";
 import { conditionMet, relativeVolume, type LiveValues } from "../src/analysis/kpis";
 import { ruleScore } from "../src/analysis/screen";
 import { num } from "../src/ibkr/market";
-import { holdUntil, nyEpoch, sizePlan, tradingDays, validUntil } from "../src/planner";
+import { holdUntil, nyEpoch, requestWarnings, sizePlan, staleReason, tradingDays, validUntil, widenMaxEntry } from "../src/planner";
 import { bracketOrders, bracketSpec, closeOrderBody } from "../src/orders";
 import { marketOpen, nyClock } from "../src/market-hours";
 import type { RawPlan } from "../src/ai/analyst";
@@ -120,6 +120,41 @@ describe("plan sizing", () => {
   it("scores a clean long setup above a short one", () => {
     const k = { trend1d: "up", price: 100, sma200: 90, emaTrend5mPct: 0.1, vwapDistPct: 0.3, rsi1d: 58, relVolume: 1.8, distResistancePct: 6, distSupportPct: 2, atrPct: 2, macdHist1d: 0.2, changePct: 1 } as never;
     expect(ruleScore(k, "long").score).toBeGreaterThan(ruleScore(k, "short").score);
+  });
+});
+
+describe("fixes from the 2026-12-15 session", () => {
+  const req = { budget: 300, risk: "low" as const, instruments: "stocks" as const, horizon: "intraday" as const };
+  const now = new Date("2026-12-15T14:32:00Z").getTime();
+  it("refuses to approve a plan the market has already left", () => {
+    const p = sizePlan(raw({ symbol: "DIS", entry: 134.45, max_entry: 134.55, stop: 133.75, target: 135.9, invalidation: 133.6 }), req, now);
+    expect(staleReason(p, 134.1, now)).toBeUndefined();
+    expect(staleReason(p, 133.5, now + 21 * 60_000)).toMatch(/past the cancel level/);
+    expect(staleReason(p, 133.7, now)).toMatch(/past the stop/);
+    expect(staleReason(p, 136, now)).toMatch(/at the target/);
+    expect(staleReason(p, 134.1, now + 5 * 3600_000)).toMatch(/run out/);
+    expect(staleReason(p, NaN, now)).toMatch(/no live price/);
+  });
+  it("widens the entry only while reward:risk and the budget still hold", () => {
+    expect(widenMaxEntry(true, 100, 100.05, 98, 106, 2, 3)).toBe(100.45); // 0.15 ATR
+    expect(widenMaxEntry(true, 100, 100.05, 98, 104.3, 2, 3)).toBe(100.1); // reward:risk 2 is reached at 100.10
+    expect(widenMaxEntry(true, 100, 100.05, 98, 106, 2, 3, 100.2)).toBe(100.2); // budget
+    expect(widenMaxEntry(false, 100, 99.95, 102, 94, 2, 3)).toBe(99.55);
+    expect(widenMaxEntry(true, 100, 100.05, 98, 106, 2, NaN)).toBe(100.05);
+  });
+  it("keeps the price band as wide as the order, and the loss inside the cap", () => {
+    const band = [{ kpi: "price" as const, op: "between" as const, value: 99.9, value2: 100.05, label: "x" }];
+    const p = sizePlan(raw({ max_entry: 100.05, target: 106, entry_conditions: band }), { ...req, budget: 5000 }, now, 3);
+    expect(p.maxEntry).toBe(100.45);
+    expect(p.entryConditions[0]).toMatchObject({ value: 99.9, value2: 100.45, label: "Price between 99.9 and 100.45" });
+    expect(p.quantity * (p.maxEntry - p.stop)).toBeLessThanOrEqual(100); // 2% of 5,000
+  });
+  it("does not show share counts on an option idea, and warns on tiny option budgets", () => {
+    const p = sizePlan(raw({ instrument: "option" }), { ...req, instruments: "options", risk: "medium" }, now);
+    expect([p.quantity, p.cost, p.maxLoss]).toEqual([0, 0, 0]);
+    expect(p.problems).toEqual([]);
+    expect(requestWarnings({ ...req, instruments: "options", risk: "medium" })[0]).toMatch(/US\$12.*0\.22.*US\$1400/);
+    expect(requestWarnings({ ...req, budget: 2000, instruments: "options", risk: "medium" })).toEqual([]);
   });
 });
 

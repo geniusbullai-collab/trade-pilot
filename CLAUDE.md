@@ -15,8 +15,8 @@ Read `.claude/memory/MEMORY.md` first; save memories there (not in ~/.claude/pro
 ## How it works
 New trade (budget, risk, instruments, horizon) → `scanMarket` (IBKR scanners + core list, daily and 5-min KPIs,
 rule score) → Claude researches the top 10 on the web → Claude shortlists 5 with full plans (structured output)
-→ `sizePlan` checks and sizes every plan → the trader approves one → the Desk checks the entry conditions every
-minute in market hours → asks "Go ahead?" (push) → on the trader's tap a bracket (entry LMT + STP + take-profit LMT)
+→ `sizePlan` checks and sizes every plan → the trader approves one → the Desk checks the entry conditions every 30 s
+in market hours → asks "Go ahead?" (push) → on the trader's tap a bracket (entry LMT + STP + take-profit LMT)
 goes to IBKR → the Desk watches; exit signals, the time stop and Claude's 30-minute reviews ask the trader before
 closing or moving the stop. Stop and target rest at IBKR, so they work without the app.
 

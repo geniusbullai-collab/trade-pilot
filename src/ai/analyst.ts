@@ -147,6 +147,7 @@ SYMBOLS:
 
 How a plan works in our system:
 - "entry" is the limit price for the underlying stock. "max_entry" is the furthest it may chase (higher than entry for long, lower for short). The order is only sent when every entry condition is true AND the trader taps go-ahead.
+- Entry width: conditions are sampled about every 30 seconds, so a window of a few cents is missed. Leave at least 0.15 x daily ATR between "entry" and "max_entry", choose stop and target so the required reward:risk still holds at max_entry, and never use a price "between" band tighter than that. If the chart does not allow it, the idea is not good enough.
 - "stop" and "target" are prices of the underlying. They are sent to IBKR as real stop and take-profit orders when the entry fills. Long: stop < entry < target. Short: target < entry < stop.
 - "invalidation": if the underlying trades through this before entry, the plan is cancelled (long: below it; short: above it). Usually at or just beyond the stop.
 - "valid_minutes": how long the plan may wait for its entry conditions (market minutes, 15-390).

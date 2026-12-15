@@ -1,2 +1,2 @@
-- [Trade Pilot status](trade-pilot-status.md) — built + deployed 2026-12-14; setup done 2026-12-14 (sign-in, keys, repo); all checks green; next: first small real scan
+- [Trade Pilot status](trade-pilot-status.md) — built + deployed 2026-12-14; setup done 2026-12-14 (sign-in, keys, repo); first live session 2026-12-15 reviewed, 5 fixes deployed; no real order yet
 - [IBKR facts verified](trade-pilot-ibkr-facts.md) — bracket format verified on paper, cOID matching, volume x100, snapshot fields

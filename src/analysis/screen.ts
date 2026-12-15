@@ -91,6 +91,7 @@ export interface ScanResult {
   market: MarketView;
   candidates: Candidate[];
   scanned: number;
+  tooDear: number; // names skipped because one share costs more than the budget
 }
 
 export async function scanMarket(m: Market, req: TradeRequest, progress: (note: string) => Promise<void>): Promise<ScanResult> {
@@ -111,7 +112,10 @@ export async function scanMarket(m: Market, req: TradeRequest, progress: (note: 
 
   await progress(`Pricing ${universe.size} names`);
   const quotes = await m.quotes([...universe]);
-  const liquid = Object.values(quotes).filter((q) => q.last >= p.minPrice && (q.avgVolume === 0 || q.avgVolume * q.last >= p.minDollarVolM * 1e6 * 0.5));
+  // Stocks are bought in whole shares: a name that costs more than the budget can never be traded.
+  const affordable = (q: Quote) => req.instruments !== "stocks" || q.last <= req.budget;
+  const tooDear = Object.values(quotes).filter((q) => q.last >= p.minPrice && !affordable(q)).length;
+  const liquid = Object.values(quotes).filter((q) => affordable(q) && q.last >= p.minPrice && (q.avgVolume === 0 || q.avgVolume * q.last >= p.minDollarVolM * 1e6 * 0.5));
   // Most "in play" first: big moves and heavy volume against normal.
   const inPlay = (q: Quote) => Math.abs(q.changePct) + (q.avgVolume > 0 ? Math.min(4, q.volume / q.avgVolume) : 0);
   // The movers from IBKR's scanners, plus the liveliest of the core list, so the AI always has well-known names too.
@@ -137,6 +141,7 @@ export async function scanMarket(m: Market, req: TradeRequest, progress: (note: 
 
   return {
     scanned: universe.size,
+    tooDear,
     candidates: candidates.slice(0, 10),
     market: { at: new Date().toISOString(), status: marketStatusText(), spy, qqq, iwm, sectors, mood: moodOf(spy, qqq), brief: "", headlines: [] },
   };

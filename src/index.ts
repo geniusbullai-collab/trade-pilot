@@ -31,6 +31,7 @@ export default {
       if (url.pathname === "/api/settings" && req.method === "POST") return json(await desk.settings(await body()));
       if (url.pathname === "/api/test-push" && req.method === "POST") return json(await desk.testPush());
       if (url.pathname === "/api/check" && req.method === "POST") return json(await desk.checkKeys());
+      if (url.pathname === "/api/precheck" && req.method === "POST") return json(await desk.precheck(await body()));
       if (url.pathname === "/api/chart" && req.method === "GET") {
         const symbol = (url.searchParams.get("symbol") ?? "").toUpperCase();
         if (!/^[A-Z.]{1,6}$/.test(symbol)) return json({ error: "Bad symbol." }, 400);
