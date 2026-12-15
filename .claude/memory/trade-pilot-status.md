@@ -85,3 +85,5 @@ cancelling anything if the market is closed or there is no bid; waits for IBKR t
 `reviewPrompt` separates stock and option prices. Tested end to end on PAPER with a BAC call (buy, ask, keep, cancelled close, repriced
 close); the AI review wording only in unit tests. Paper has no live quotes: the test used a local relay (market data GETs to the real
 login, all else to /paper) and `wrangler dev --env-file` (.dev.vars beats --var).
+Option fixes DEPLOYED 2026-12-15 16:21 ET (version 0191c986), after the 16:10 learning review window. Still to check in the signed-in app:
+the first learning review's result, Admin numbers for the day (P&L -2.96, commissions 2.01). First real option trade: one contract.
