@@ -68,3 +68,12 @@ First REAL trade, 2026-12-15: short 8 NKE filled 33.565 (12:50 ET), stopped out 
 commissions. Entry, bracket, stop fill and target cancellation all worked live at IBKR.
 Admin tab + learning deployed 2026-12-15 about 15:30 ET, after the owner confirmed the app was idle.
 Still to check: /api/report and /api/learning in the live app; the first AI lessons call is untested.
+
+**Option path review, 2026-12-15 (nothing changed in code yet).** Works on live data: contract choice (NKE, BAC), sizing, real-account
+order previews; a BUY option bracket was accepted and cancelled on PAPER. No real option trade yet. Found by reading the code, to fix
+BEFORE the first one: (1) `review()` gets the option premium as fill/stop but the stock's target and price, so its advice can be
+wrong; (2) `closePosition` cancels stop+target, then sends one limit at the bid; if it doesn't fill nothing reprices or alerts;
+(3) `place()` doesn't recheck the stock price against maxEntry/stop for options; (4) the option stop is premium-only, nothing acts when
+the stock itself breaks `plan.stop`. IBKR refused a ~US$1,465 SPY call preview (account equity must stay above CAD 2,500).
+Early exit: exit signals (each minute) and Claude reviews (every 30 min) only ASK; only the IBKR stop acts alone. NKE: no exit ask came
+before the stop; its VWAP signal was reached only as the stop was hit.
