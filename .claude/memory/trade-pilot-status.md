@@ -87,3 +87,17 @@ close); the AI review wording only in unit tests. Paper has no live quotes: the 
 login, all else to /paper) and `wrangler dev --env-file` (.dev.vars beats --var).
 Option fixes DEPLOYED 2026-12-15 16:21 ET (version 0191c986), after the 16:10 learning review window. Still to check in the signed-in app:
 the first learning review's result, Admin numbers for the day (P&L -2.96, commissions 2.01). First real option trade: one contract.
+
+**"No trades" review, 2026-12-17 (read from the live app).** 12-16/17: 8 scans in a row ended "no trade" at US$300-500, then the ninth
+(c1f1de1e) gave PLTR: long 2 @ 191.28, stop 186.30, target 202.80, held to 12-22 15:50 at the latest; both exits confirmed at IBKR.
+Connections, scans and AI calls all worked. Causes, NOT fixed yet (asked the owner):
+1. Budget: fees ~US$2 round trip against the lesson "fees under 0.25R" make US$300 Medium (US$12 loss cap) nearly untradable; the
+   free precheck doesn't say so before a paid scan.
+2. Learning bug: `replayPlan` divides by |entry - stop| but may enter as far as maxEntry, so a normal stop shows as about -1.7R. The AI
+   took that as slippage and shrinks size again, although `sizePlan` already sizes from maxEntry (double counting).
+3. Scan slots: ATR is checked only AFTER picking 26 names; all 14 "mover" slots went to names over the 6% ATR limit (leveraged ETFs,
+   small caps), while AMZN, PANW, SHOP, UBER, BAC, AAPL were never charted.
+4. `kpisFor(...).catch(() => undefined)` hides IBKR 429s: names vanish silently (1 candidate at 12:14 ET, 7 at 12:16; likely cause).
+5. `moodOf` is mostly the daily trend, so it said "risk-off" all day with SPY +2.7%; right for 1-5 days, misleading for intraday.
+Chart: a failed first load left the error on screen for good; now a note plus retry every 10 s (tested locally, NOT DEPLOYED yet).
+Don't run heavy probes against the live gateway while the owner is scanning or in a trade: mine caused 429s at 12:24 ET.

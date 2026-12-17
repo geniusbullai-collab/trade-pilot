@@ -131,7 +131,8 @@ main { max-width: 640px; margin: 0 auto; padding: 12px 12px 0; }
 .idea .setup { font-size: 12px; color: var(--muted); margin: 6px 0; min-height: 34px; }
 
 /* plan */
-.chart-wrap { height: 280px; margin: 0 -4px; }
+.chart-wrap { height: 280px; margin: 0 -4px; position: relative; }
+.chart-note { position: absolute; inset: 40% 12px auto; z-index: 5; }
 .tf { display: flex; gap: 6px; }
 .tf button { padding: 4px 10px; border-radius: 8px; background: var(--card2); font-size: 12px; font-weight: 700; color: var(--muted); }
 .tf button.on { color: var(--text); background: var(--line); }

@@ -703,12 +703,25 @@ async function drawChart(box, p, t) {
       else chart.timeScale().fitContent();
     }
   };
-  state.chartReload = () => load().catch(() => {});
-  try {
-    await load();
-  } catch (e) {
-    box.replaceChildren(h("div", { class: "empty" }, "Chart unavailable: " + e.message));
-  }
+  // A failed load (usually IBKR's request limit) shows a note over the chart and tries again; the chart itself stays.
+  const note = h("div", { class: "empty chart-note" });
+  let retry = 0;
+  const reload = async () => {
+    clearTimeout(retry);
+    try {
+      await load();
+      note.remove();
+    } catch (e) {
+      if (state.chart !== chart) return;
+      if (first) {
+        note.textContent = `Chart data is late, trying again. (${e.message})`;
+        box.append(note);
+      }
+      retry = setTimeout(() => state.chart === chart && reload(), 10000);
+    }
+  };
+  state.chartReload = reload;
+  await reload();
 }
 function nyOffsetSec(ms) {
   const d = new Date(ms);
