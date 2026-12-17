@@ -112,3 +112,4 @@ Don't run heavy probes against the live gateway while the owner is scanning or i
    IBKR still answers 429 when two scans run back to back (shared login), so a few names can be lost then.
 5. `market.session` (rising/mixed/falling today) next to `mood` (longer trend); for intraday the prompt puts today first.
 Not changed: `ruleScore` still leans on the daily trend, so on a rebound day it tags strong names "short"; Claude may disagree.
+DEPLOYED 2026-12-17 12:39 ET (version ec444958) with PLTR open; stop/target and monitoring confirmed afterwards. Restated record: 9 cases, 2 won, average -0.78R after fees (was -1.35R). Not yet seen: a paid scan on the new code, and the 16:10 review.
