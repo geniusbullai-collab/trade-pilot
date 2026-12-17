@@ -175,6 +175,7 @@ How a plan works in our system:
 - "entry" is the limit price for the underlying stock. "max_entry" is the furthest it may chase (higher than entry for long, lower for short). The order is only sent when every entry condition is true AND the trader taps go-ahead.
 - Entry width: conditions are sampled about every 30 seconds, so a window of a few cents is missed. Leave at least 0.15 x daily ATR between "entry" and "max_entry", choose stop and target so the required reward:risk still holds at max_entry, and never use a price "between" band tighter than that. If the chart does not allow it, the idea is not good enough.
 - "stop" and "target" are prices of the underlying. They are sent to IBKR as real stop and take-profit orders when the entry fills. Long: stop < entry < target. Short: target < entry < stop.
+- Size is set by our code, not by you: shares x distance from max_entry to stop stays inside the loss limit, so the worst allowed fill is already covered. Do not shrink or reject an idea again for entry slippage. Fees are about US$2 per round trip.
 - "invalidation": if the underlying trades through this before entry, the plan is cancelled (long: below it; short: above it). Usually at or just beyond the stop.
 - "valid_minutes": how long the plan may wait for its entry conditions (market minutes, 15-390).
 - "hold_days": 0 means flat before today's close (intraday); 1-5 means it may be held that many trading days.
@@ -186,7 +187,8 @@ ${LIVE_KPIS.map((k) => `  ${k}: ${LIVE_KPI_HELP[k]}`).join("\n")}
     const user = `Now: ${now}. ${market.status}.
 Trader's request: budget US$${req.budget}, risk level ${p.label} (most the trade may lose: ${p.lossPctOfBudget}% of budget = US$${((req.budget * p.lossPctOfBudget) / 100).toFixed(0)}; reward:risk at least ${p.minRR}), instruments: ${instruments}, horizon: ${req.horizon === "intraday" ? "intraday (hold_days 0)" : "swing, 1-5 trading days"}.${p.allowShort ? "" : " Long ideas only at this risk level."}
 
-MARKET (mood by our rules: ${market.mood})
+MARKET. Longer trend (daily averages, changes over weeks): ${market.mood}. Today's session so far: ${market.session ?? "mixed"}.
+${req.horizon === "intraday" ? "This trade ends today, so today's session counts more than the longer trend; the longer trend alone is not a reason to stand aside." : "This trade may be held for days, so the longer trend and scheduled events count as much as today's session."}
 ${market.brief}
 ${market.spy ? fmtK(market.spy) : ""}
 ${market.qqq ? fmtK(market.qqq) : ""}
@@ -222,6 +224,7 @@ Write thesis, market_fit and fundamentals in at most 35 words each; risks as 2-3
       fallbacks: "default",
       output_config: { effort: "medium", format: betaZodOutputFormat(LessonsZ) },
       system: `You review the results of a short-term trading desk whose plans you write, and keep its list of lessons. Be a sceptical statistician: a handful of trades proves nothing, results on one day are correlated, and a rule fitted to a few cases usually fails next week.
+- 1R is the loss from the worst allowed entry (max_entry) to the stop, the amount the position is sized for. A stop should therefore cost about -1R or less before fees; only a price gap makes it worse.
 - lessons: at most 6, each one sentence the desk can act on when it picks setups, entry conditions, stops or targets, or decides to stand aside. "why" states the evidence with its number of cases. Keep, reword, merge or drop the current lessons as the evidence requires; drop any that the results contradict. Facts about mechanics (an entry that can't trigger, fees that eat the target) may rest on few cases; claims about what makes money need at least 10. With little evidence return few lessons or none.
 - Lessons can never loosen the loss limit, the minimum reward:risk or the trader's confirmations.
 - suggestions: at most 3 things only the trader can change (budget, risk level, holding time, rules in the code), or none.

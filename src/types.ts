@@ -111,7 +111,8 @@ export interface MarketView {
   qqq?: Kpis;
   iwm?: Kpis;
   sectors: { symbol: string; name: string; changePct: number }[];
-  mood: "risk-on" | "neutral" | "risk-off";
+  mood: "risk-on" | "neutral" | "risk-off"; // mostly the daily trend of SPY and QQQ
+  session?: "rising" | "mixed" | "falling"; // today only
   brief: string;
   headlines: string[];
 }

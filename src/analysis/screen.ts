@@ -1,10 +1,12 @@
 // The market scan: market regime, a universe of liquid names (core list + IBKR's live scanners), KPIs for the
 // most active, and a rule score that ranks them before Claude reads the best ten.
 
-import type { Market, Quote } from "../ibkr/market";
+import type { Bar, Market, Quote } from "../ibkr/market";
+import { IbkrError } from "../ibkr/client";
+import { atr, nyDate } from "./indicators";
 import { computeKpis, type Kpis } from "./kpis";
 import { RISK, type MarketView, type TradeRequest } from "../types";
-import { marketStatusText } from "../market-hours";
+import { marketStatusText, nyClock } from "../market-hours";
 
 export const INDEXES = ["SPY", "QQQ", "IWM"];
 export const SECTORS: Record<string, string> = {
@@ -27,6 +29,24 @@ const CORE_STOCKS = [
 ];
 const CORE_ETFS = ["SPY", "QQQ", "IWM", "DIA", "SMH", "XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "GLD", "TLT"];
 const SCANS = ["TOP_PERC_GAIN", "TOP_PERC_LOSE", "MOST_ACTIVE", "HOT_BY_VOLUME"];
+
+/** Today's daily charts by symbol. IBKR limits history requests, and between two scans only the last bar changes. */
+const dailyToday = new Map<string, { day: string; bars: Bar[] }>();
+async function dailyBars(m: Market, q: Quote): Promise<Bar[]> {
+  const day = nyClock().date;
+  const hit = dailyToday.get(q.symbol);
+  if (hit?.day === day) {
+    const last = hit.bars.at(-1)!;
+    return [...hit.bars.slice(0, -1), { ...last, c: q.last, h: Math.max(last.h, q.last, q.high || 0), l: Math.min(last.l, q.last, q.low || Infinity) }];
+  }
+  const bars = await m.bars(q.symbol, "1y", "1d");
+  if (bars.length && nyDate(bars.at(-1)!.t) === day) dailyToday.set(q.symbol, { day, bars });
+  return bars;
+}
+
+/** Clearly too volatile for this level, from the yearly volatility in IBKR's quote (a daily ATR% is about a fifteenth of it).
+ *  Only the clear cases: names near the line still get their chart checked. */
+export const clearlyWild = (q: Quote, maxAtrPct: number): boolean => q.histVol > maxAtrPct * 17;
 
 export type Candidate = Kpis & { ruleScore: number; direction: "long" | "short"; tags: string[] };
 
@@ -87,10 +107,21 @@ export function moodOf(spy?: Kpis, qqq?: Kpis): MarketView["mood"] {
   return pts >= 2 ? "risk-on" : pts <= -2 ? "risk-off" : "neutral";
 }
 
+/** How the session itself is going, whatever the longer trend says. */
+export function sessionOf(spy?: Kpis, qqq?: Kpis): NonNullable<MarketView["session"]> {
+  const ks = [spy, qqq].filter(Boolean) as Kpis[];
+  if (!ks.length) return "mixed";
+  const all = (f: (k: Kpis) => boolean) => ks.every(f);
+  if (all((k) => k.changePct > 0.25 && k.vwapDistPct > 0)) return "rising";
+  if (all((k) => k.changePct < -0.25 && k.vwapDistPct < 0)) return "falling";
+  return "mixed";
+}
+
 export interface ScanResult {
   market: MarketView;
   candidates: Candidate[];
   scanned: number;
+  missed: string[]; // names IBKR gave no chart for, so they could not be judged
   tooDear: number; // names skipped because one share costs more than the budget
 }
 
@@ -121,16 +152,49 @@ export async function scanMarket(m: Market, req: TradeRequest, progress: (note: 
   // The movers from IBKR's scanners, plus the liveliest of the core list, so the AI always has well-known names too.
   const core = new Set([...CORE_ETFS, ...CORE_STOCKS]);
   const ranked = liquid.filter((q) => !INDEXES.includes(q.symbol) || req.risk === "low").sort((a, b) => inPlay(b) - inPlay(a));
-  const movers = ranked.filter((q) => !core.has(q.symbol)).slice(0, 14);
-  const shortlist = [...movers, ...ranked.filter((q) => core.has(q.symbol)).slice(0, 26 - movers.length)];
 
-  await progress(`Charting the ${shortlist.length} most active (daily + 5-minute)`);
-  const kp = await mapLimit(shortlist, 4, (q) => kpisFor(m, q.symbol, q).catch(() => undefined));
+  // Daily charts first: a name too wild (or too thin) for this risk level must not take a place from one that fits.
+  await progress("Checking which names fit this risk level");
+  const missed = new Set<string>();
+  const load = async <T>(symbol: string, fn: () => Promise<T>): Promise<T | undefined> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await fn();
+      } catch (e) {
+        if (e instanceof IbkrError && attempt === 0) continue;
+        missed.add(symbol);
+        console.error(`scan ${symbol}`, (e as Error).message);
+        return undefined;
+      }
+    }
+  };
+  const fits = async (q: Quote): Promise<Bar[] | undefined> => {
+    const daily = await load(q.symbol, () => dailyBars(m, q));
+    if (!daily || daily.length < 60) return undefined; // recent listings have no usable history
+    const atrPct = (atr(daily, 14) / q.last) * 100;
+    const turnover = daily.slice(-20).reduce((s, b) => s + b.c * b.v, 0) / 20 / 1e6;
+    return atrPct <= p.maxAtrPct && atrPct >= p.minAtrPct && !(turnover > 0 && turnover < p.minDollarVolM) ? daily : undefined;
+  };
+  const take = async (list: Quote[], want: number) => {
+    const out: { q: Quote; daily: Bar[] }[] = [];
+    for (let i = 0; i < list.length && out.length < want; i += 4) {
+      const batch = list.slice(i, i + 4);
+      const days = await Promise.all(batch.map(fits));
+      batch.forEach((q, j) => days[j] && out.push({ q, daily: days[j]! }));
+    }
+    return out.slice(0, want);
+  };
+  const movers = await take(ranked.filter((q) => !core.has(q.symbol) && !clearlyWild(q, p.maxAtrPct)).slice(0, 18), 8);
+  const shortlist = [...movers, ...(await take(ranked.filter((q) => core.has(q.symbol) && !clearlyWild(q, p.maxAtrPct)), 20 - movers.length))];
+
+  await progress(`Charting the ${shortlist.length} most active that fit (5-minute)`);
+  const kp = await mapLimit(shortlist, 4, async ({ q, daily }) => {
+    const five = await load(q.symbol, () => m.bars(q.symbol, "5d", "5min"));
+    return five && computeKpis(q.symbol, daily, five, q);
+  });
   const candidates: Candidate[] = [];
   for (const k of kp) {
     if (!k || !Number.isFinite(k.price)) continue;
-    if (k.atrPct > p.maxAtrPct || k.atrPct < p.minAtrPct) continue;
-    if (k.avgDollarVolM && k.avgDollarVolM < p.minDollarVolM) continue;
     const long = ruleScore(k, "long", spy);
     const short = p.allowShort || req.instruments !== "stocks" ? ruleScore(k, "short", spy) : { score: -1, tags: [] };
     const best = short.score > long.score ? { ...short, direction: "short" as const } : { ...long, direction: "long" as const };
@@ -141,8 +205,9 @@ export async function scanMarket(m: Market, req: TradeRequest, progress: (note: 
 
   return {
     scanned: universe.size,
+    missed: [...missed],
     tooDear,
     candidates: candidates.slice(0, 10),
-    market: { at: new Date().toISOString(), status: marketStatusText(), spy, qqq, iwm, sectors, mood: moodOf(spy, qqq), brief: "", headlines: [] },
+    market: { at: new Date().toISOString(), status: marketStatusText(), spy, qqq, iwm, sectors, mood: moodOf(spy, qqq), session: sessionOf(spy, qqq), brief: "", headlines: [] },
   };
 }

@@ -90,7 +90,7 @@ the first learning review's result, Admin numbers for the day (P&L -2.96, commis
 
 **"No trades" review, 2026-12-17 (read from the live app).** 12-16/17: 8 scans in a row ended "no trade" at US$300-500, then the ninth
 (c1f1de1e) gave PLTR: long 2 @ 191.28, stop 186.30, target 202.80, held to 12-22 15:50 at the latest; both exits confirmed at IBKR.
-Connections, scans and AI calls all worked. Causes, NOT fixed yet (asked the owner):
+Connections, scans and AI calls all worked. Causes (all fixed later that day, see below):
 1. Budget: fees ~US$2 round trip against the lesson "fees under 0.25R" make US$300 Medium (US$12 loss cap) nearly untradable; the
    free precheck doesn't say so before a paid scan.
 2. Learning bug: `replayPlan` divides by |entry - stop| but may enter as far as maxEntry, so a normal stop shows as about -1.7R. The AI
@@ -99,5 +99,16 @@ Connections, scans and AI calls all worked. Causes, NOT fixed yet (asked the own
    small caps), while AMZN, PANW, SHOP, UBER, BAC, AAPL were never charted.
 4. `kpisFor(...).catch(() => undefined)` hides IBKR 429s: names vanish silently (1 candidate at 12:14 ET, 7 at 12:16; likely cause).
 5. `moodOf` is mostly the daily trend, so it said "risk-off" all day with SPY +2.7%; right for 1-5 days, misleading for intraday.
-Chart: a failed first load left the error on screen for good; now a note plus retry every 10 s (tested locally, NOT DEPLOYED yet).
+Chart: a failed first load left the error on screen for good; now a note plus retry every 10 s (tested locally).
 Don't run heavy probes against the live gateway while the owner is scanning or in a trade: mine caused 429s at 12:24 ET.
+
+**Fixes for the five causes, 2026-12-17 (owner: "Yes, fix and deploy"). No loss limit, reward:risk or confirmation changed.**
+1. `requestWarnings` warns before a paid stock scan when ~US$2 of fees would pass a quarter of a typical risk (Medium intraday: under US$550).
+2. R is now measured from maxEntry to the stop (`inR`); `restateResults` corrects stored outcomes once (kv `rFromMaxEntry`), clears the old
+   lessons (kept in kv `lessonsBeforeRFix`) and queues every case for the next 16:10 review. Prompts say size is already safe.
+3. `scanMarket` checks fit before giving a place: `clearlyWild` uses IBKR's quoted yearly volatility (ATR% is about HV/15), then daily charts;
+   up to 8 movers, 20 names in all. Daily charts are reused within the day (`dailyToday`).
+4. `historySlot`: at most 3 history requests at once, 300 ms apart, one retry; names still lost are listed in the trade's log (`missed`).
+   IBKR still answers 429 when two scans run back to back (shared login), so a few names can be lost then.
+5. `market.session` (rising/mixed/falling today) next to `mood` (longer trend); for intraday the prompt puts today first.
+Not changed: `ruleScore` still leans on the daily trend, so on a rebound day it tags strong names "short"; Claude may disagree.

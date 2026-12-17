@@ -494,7 +494,7 @@ function marketCard(m) {
   return h(
     "div",
     { class: "card" },
-    h("div", { class: "row" }, h("h3", {}, "Market"), h("span", { class: "mood " + moodCls }, "● ", m.mood)),
+    h("div", { class: "row" }, h("h3", {}, "Market"), h("span", { class: "mood " + moodCls }, "● ", m.session ? `trend ${m.mood} · today ${m.session}` : m.mood)),
     h("div", { class: "grid3" }, idx(m.spy), idx(m.qqq), idx(m.iwm)),
     h(
       "details",

@@ -7,7 +7,10 @@ import { entryBlock, holdUntil, nyEpoch, requestWarnings, sizePlan, staleReason,
 import { bracketOrders, bracketSpec, closeOrderBody } from "../src/orders";
 import { marketOpen, nyClock } from "../src/market-hours";
 import { addDays, periodDays, periodInstants, summarize, type CostRow, type TradeRow } from "../src/journal";
-import { replayPlan, trackRecord, trackRecordText, type Outcome } from "../src/learning";
+import { moodOf, scanMarket, sessionOf } from "../src/analysis/screen";
+import { IbkrError } from "../src/ibkr/client";
+import { historySlot, type Market } from "../src/ibkr/market";
+import { inR, replayPlan, trackRecord, trackRecordText, type Outcome } from "../src/learning";
 import { reviewPrompt, type RawPlan } from "../src/ai/analyst";
 import type { Kpis } from "../src/analysis/kpis";
 import type { Plan } from "../src/types";
@@ -196,8 +199,8 @@ describe("learning", () => {
   const plan = sizePlan(raw({ entry: 100, max_entry: 100.5, stop: 98, target: 105, invalidation: 97.5, entry_conditions: [{ kpi: "price", op: "above", value: 100, value2: null, label: "" }] }), req, T0);
   const run = (cs: [number, number, number][], now = T0 + 86_400_000) => replayPlan(plan, T0, daily, five(cs), daily, five(cs), now);
   it("replays target, stop, cancel and no entry", () => {
-    expect(run([[100, 99, 99.5], [100.4, 99.6, 100.2], [105.2, 100, 105]])).toMatchObject({ result: "target", entry: 100.2, r: 2.4 });
-    expect(run([[100.4, 99.6, 100.2], [105.2, 97.9, 100]])).toMatchObject({ result: "stop", r: -1.1 }); // both touched: the stop counts
+    expect(run([[100, 99, 99.5], [100.4, 99.6, 100.2], [105.2, 100, 105]])).toMatchObject({ result: "target", entry: 100.2, r: 1.92 });
+    expect(run([[100.4, 99.6, 100.2], [105.2, 97.9, 100]])).toMatchObject({ result: "stop", r: -0.88 }); // both touched: the stop counts
     expect(run([[99.8, 97.4, 99]])).toEqual({ result: "cancelled", r: null, netR: null });
     expect(run([[99.8, 99, 99.5]])).toMatchObject({ result: "not_triggered" });
   });
@@ -206,7 +209,7 @@ describe("learning", () => {
     expect(run([[99.8, 99, 99.5]], T0 + 300_000)).toBeUndefined();
     const one = { ...plan, quantity: 1 };
     const res = replayPlan(one, T0, daily, five([[100.4, 99.6, 100.2], [105.2, 100, 105]]), daily, five([[100.4, 99.6, 100.2], [105.2, 100, 105]]), T0 + 86_400_000)!;
-    expect(res.r! - res.netR!).toBeCloseTo(1, 5); // US$2 of fees on US$2 of risk
+    expect(res.r! - res.netR!).toBeCloseTo(0.8, 5); // US$2 of fees on US$2.50 of risk
   });
   it("counts rescans of one stock on one day once, and calls small samples what they are", () => {
     const o = (x: Partial<Outcome>): Outcome => ({ result: "stop", r: -1, netR: -1, tradeId: "a", idx: 0, day: "2026-12-14", symbol: "DIS", direction: "long", instrument: "stock", setup: "", score: 60, mood: "risk-off", risk: "low", horizon: "intraday", picked: true, noTrade: false, approved: false, ...x });
@@ -215,6 +218,64 @@ describe("learning", () => {
     expect(rec.all).toMatchObject({ n: 2, wins: 1, avgR: 0.5 });
     expect(trackRecordText(rec, [])).toMatch(/2 cases, 1 won, average 0.5R after fees \(too early\)/);
     expect(trackRecordText(trackRecord([]), [])).toBe("");
+  });
+});
+
+describe("risk units", () => {
+  it("a stop after the worst allowed fill costs 1R, long and short", () => {
+    expect(inR({ direction: "long", instrument: "stock", quantity: 4, entry: 100, maxEntry: 100.5, stop: 98 } as Plan, 100.5, 98)).toEqual({ r: -1, netR: -1.2 });
+    expect(inR({ direction: "short", instrument: "stock", quantity: 8, entry: 33.75, maxEntry: 33.56, stop: 33.95 } as Plan, 33.56, 33.95).r).toBe(-1);
+  });
+  it("warns before a paid scan when fees would eat the risk", () => {
+    const q = { risk: "medium" as const, instruments: "stocks" as const, horizon: "intraday" as const };
+    expect(requestWarnings({ ...q, budget: 300 })[0]).toMatch(/fees of about US\$2 would take 44%.*US\$550/);
+    expect(requestWarnings({ ...q, budget: 550 })).toEqual([]);
+    expect(requestWarnings({ ...q, budget: 300, horizon: "swing" })).toEqual([]);
+    expect(requestWarnings({ ...q, budget: 300, risk: "low", horizon: "swing" })[0]).toMatch(/US\$400/);
+  });
+});
+
+describe("market scan", () => {
+  const DAY = 86_400_000;
+  const t0 = new Date("2026-12-17T15:00:00Z").getTime();
+  const bars = (n: number, step: number, range: number): Bar[] => Array.from({ length: n }, (_, i) => ({ t: t0 - (n - i) * step, o: 100, h: 100 + range / 2, l: 100 - range / 2, c: 100, v: 5_000_000 }));
+  const fake = (wild: string[], broken: string[], flaky: string[]) => {
+    const tries: Record<string, number> = {};
+    const q = (symbol: string) => ({ symbol, histVol: wild.includes(symbol) && symbol < "WK" ? 200 : 30, last: 100, priorClose: 99, changePct: wild.includes(symbol) ? 25 : 1, volume: 1e7, avgVolume: 1e7, bid: 100, ask: 100.1 });
+    return {
+      quotes: async (s: string[]) => Object.fromEntries(s.map((x) => [x, q(x)])),
+      scanner: async () => [...wild, "CALMA"],
+      releaseLines: async () => undefined,
+      bars: async (s: string, _p: string, b: string) => {
+        tries[s] = (tries[s] ?? 0) + 1;
+        if (broken.includes(s) || (flaky.includes(s) && tries[s] === 1)) throw new IbkrError("429");
+        return b === "1d" ? bars(250, DAY, wild.includes(s) ? 15 : 2) : bars(200, 300_000, 0.5);
+      },
+    } as unknown as Market;
+  };
+  it("wild movers take no place, a refused chart is retried, and a lost one is reported", async () => {
+    const wild = Array.from({ length: 20 }, (_, i) => `W${String.fromCharCode(65 + i)}`);
+    const res = await scanMarket(fake(wild, ["AAPL"], ["CALMA"]), { budget: 500, risk: "medium", instruments: "stocks", horizon: "intraday" }, async () => undefined);
+    expect(res.candidates).toHaveLength(10);
+    expect(res.candidates.some((c) => wild.includes(c.symbol))).toBe(false);
+    expect(res.missed).toEqual(["AAPL"]);
+  }, 60_000);
+  it("never asks IBKR for more than three histories at once", async () => {
+    let now = 0, most = 0;
+    await Promise.allSettled(Array.from({ length: 8 }, (_, i) => historySlot(async () => {
+      most = Math.max(most, ++now);
+      await new Promise((r) => setTimeout(r, 1200));
+      now--;
+      if (i % 4 === 0) throw new Error("x");
+    })));
+    expect(most).toBe(3);
+  }, 20_000);
+  it("tells today's session from the longer trend", () => {
+    const k = (changePct: number, vwapDistPct: number) => ({ price: 90, sma200: 100, trend1d: "down", changePct, vwapDistPct }) as Kpis;
+    expect(moodOf(k(2.7, 0.5), k(3, 0.4))).toBe("risk-off");
+    expect(sessionOf(k(2.7, 0.5), k(3, 0.4))).toBe("rising");
+    expect(sessionOf(k(-1, -0.5), k(-2, -0.4))).toBe("falling");
+    expect(sessionOf(k(1, -0.5), k(2, 0.4))).toBe("mixed");
   });
 });
 

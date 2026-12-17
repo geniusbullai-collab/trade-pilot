@@ -41,11 +41,21 @@ const BAR = 5 * 60_000;
 const FEE_ROUND_TRIP = 2; // IBKR's US$1 minimum per small stock order, in and out
 const r2 = (x: number) => Math.round(x * 100) / 100 || 0;
 
+/** 1R per share: from the worst allowed fill to the stop, which is what the position is sized on. */
+const plannedRisk = (plan: Plan) => Math.abs((plan.maxEntry ?? plan.entry) - plan.stop);
+
+/** A result in units of planned risk, before and after fees. */
+export function inR(plan: Plan, entry: number, exit: number): { r: number; netR: number } {
+  const risk = plannedRisk(plan);
+  const r = ((plan.direction === "long" ? 1 : -1) * (exit - entry)) / risk;
+  const fees = plan.instrument === "stock" && plan.quantity > 0 ? FEE_ROUND_TRIP / (plan.quantity * risk) : 0;
+  return { r: r2(r), netR: r2(r - fees) };
+}
+
 /** What the plan would have done from `from` on. Undefined while it is still undecided or the bars are missing. */
 export function replayPlan(plan: Plan, from: number, daily: Bar[], five: Bar[], spyDaily: Bar[], spyFive: Bar[], now = Date.now()): Replay | undefined {
   const long = plan.direction === "long";
-  const s = long ? 1 : -1;
-  const risk = Math.abs(plan.entry - plan.stop);
+  const risk = plannedRisk(plan);
   const validUntil = Date.parse(plan.validUntil);
   const holdUntil = Date.parse(plan.holdUntil);
   const done = five.filter((b) => b.t + BAR <= now);
@@ -54,9 +64,7 @@ export function replayPlan(plan: Plan, from: number, daily: Bar[], five: Bar[], 
   let entry: number | undefined;
   let enteredAt: string | undefined;
   const out = (result: Result, exit: number): Replay => {
-    const r = (s * (exit - entry!)) / risk;
-    const fees = plan.instrument === "stock" && plan.quantity > 0 ? FEE_ROUND_TRIP / (plan.quantity * risk) : 0;
-    return { result, r: r2(r), netR: r2(r - fees), entry, exit: r2(exit), enteredAt };
+    return { result, ...inR(plan, entry!, exit), entry, exit: r2(exit), enteredAt };
   };
 
   for (let i = start; i < done.length; i++) {
@@ -147,7 +155,7 @@ export interface Lesson {
 export function trackRecordText(t: TrackRecord, lessons: Lesson[]): string {
   if (!t.ideas) return "";
   const g = (x: Group) => `${x.label}: ${x.n} cases, ${x.wins} won, average ${x.avgR}R after fees (${evidence(x.n)})`;
-  return `YOUR TRACK RECORD (your past ideas replayed on 5-minute bars, rescans of one stock on one day counted once; R = planned risk):
+  return `YOUR TRACK RECORD (your past ideas replayed on 5-minute bars, rescans of one stock on one day counted once; R = the loss the position was sized for):
 ${g(t.all)}. Of ${t.ideas} ideas: ${t.results.target} hit target, ${t.results.stop} stopped out, ${t.results.time} ran to the time stop, ${t.results.cancelled} were cancelled before entry, ${t.results.not_triggered} never triggered.
 ${t.groups.map(g).join("\n")}
 ${lessons.length ? `Lessons you drew from it:\n${lessons.map((l) => `- ${l.text} (${l.why})`).join("\n")}\n` : ""}Weigh this by its size: "too early" is a hint at most, never a reason to force or drop a good setup by itself. It never changes the loss limit or the minimum reward:risk.`;

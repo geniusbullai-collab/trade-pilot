@@ -119,6 +119,27 @@ export interface ConidCache {
   set(symbol: string, conid: number): Promise<void>;
 }
 
+// IBKR refuses (429) more than five chart-history requests at a time for the whole login, which Genius Bull shares.
+const HISTORY_AT_ONCE = 3;
+const HISTORY_GAP_MS = 300;
+let historyNext = 0;
+let historyBusy = 0;
+const historyWaiting: (() => void)[] = [];
+export async function historySlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (historyBusy >= HISTORY_AT_ONCE) await new Promise<void>((r) => historyWaiting.push(r)); // the slot is handed over
+  else historyBusy++;
+  try {
+    const wait = Math.min(5_000, historyNext - Date.now());
+    historyNext = Math.max(Date.now(), historyNext) + HISTORY_GAP_MS;
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    return await fn();
+  } finally {
+    const next = historyWaiting.shift();
+    if (next) next();
+    else historyBusy--;
+  }
+}
+
 export class Market {
   private optionsReady = new Set<string>();
   constructor(
@@ -215,9 +236,9 @@ export class Market {
   /** Chart history. period like "1y", "5d", "2d"; bar like "1d", "5min". Stock volume comes in lots of 100. */
   async bars(symbol: string, period: string, bar: string): Promise<Bar[]> {
     const conid = await this.conid(symbol);
-    const res = await this.ib.request<{ data?: { t: number; o: number; h: number; l: number; c: number; v: number }[] }>("GET", "/iserver/marketdata/history", {
+    const res = await historySlot(() => this.ib.request<{ data?: { t: number; o: number; h: number; l: number; c: number; v: number }[] }>("GET", "/iserver/marketdata/history", {
       query: { conid, period, bar, outsideRth: false },
-    });
+    }));
     return (res.data ?? []).map((b) => ({ t: b.t, o: b.o, h: b.h, l: b.l, c: b.c, v: (b.v ?? 0) * 100 }));
   }
 

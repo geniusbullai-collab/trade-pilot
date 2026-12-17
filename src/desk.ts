@@ -7,11 +7,11 @@ import Anthropic from "@anthropic-ai/sdk";
 import { IbkrClient, IbkrError } from "./ibkr/client";
 import { Market, type Account, type Bar, type Quote } from "./ibkr/market";
 import { computeKpis, conditionMet, liveValues, type Kpis } from "./analysis/kpis";
-import { kpisFor, moodOf, scanMarket } from "./analysis/screen";
+import { kpisFor, moodOf, scanMarket, sessionOf } from "./analysis/screen";
 import { Analyst } from "./ai/analyst";
 import { attachOption, entryBlock, nyEpoch, requestWarnings, sizePlan, staleReason, stockStopBroken, tradingDays } from "./planner";
 import { periodDays, periodInstants, summarize, type CostKind, type CostRow, type Period, type TradeRow } from "./journal";
-import { evidence, replayPlan, trackRecord, trackRecordText, type Lesson, type Outcome } from "./learning";
+import { evidence, inR, replayPlan, trackRecord, trackRecordText, type Lesson, type Outcome } from "./learning";
 import { bracketOrders, bracketSpec, closeOrderBody, stopOrderBody } from "./orders";
 import { makeNotifier } from "./notify";
 import { closeMinutes, isTradingDay, marketOpen, marketStatusText, nyClock } from "./market-hours";
@@ -73,6 +73,30 @@ export class Desk extends DurableObject<Env> {
       this.sql.exec("INSERT OR IGNORE INTO costs SELECT 'scan-' || id, created_at, 'ai_scan', id, json_extract(json, '$.cost.claudeUsd'), 'Market scan' FROM trades WHERE json_extract(json, '$.cost.claudeUsd') > 0");
       this.kvSet("costsBackfilled", true);
     }
+    try {
+      this.restateResults();
+    } catch (e) {
+      console.error("restating results", e); // never in the way of watching an open trade
+    }
+  }
+
+  /** Until 2026-12-17 R was measured from the ideal entry, so a normal stop looked like -1.7R. Restates those results once
+   *  and lets the next review write its lessons again from the corrected numbers. */
+  private restateResults() {
+    if (this.kvGet("rFromMaxEntry", false)) return;
+    const rows = this.outcomes();
+    for (const o of rows) {
+      const plan = this.read(o.tradeId)?.shortlist?.[o.idx];
+      if (!plan || o.entry === undefined || o.exit === undefined) continue;
+      this.sql.exec("UPDATE outcomes SET json = ? WHERE trade_id = ? AND idx = ?", JSON.stringify({ ...o, ...inR(plan, o.entry, o.exit) }), o.tradeId, o.idx);
+    }
+    if (rows.length) {
+      const old = this.kvGet<{ at?: string } | null>("lessons", null);
+      if (old) this.kvSet("lessonsBeforeRFix", old);
+      this.kvSet("lessons", { at: old?.at ?? "", cases: 0, summary: "Past results were restated after a measuring error was fixed. New lessons follow after the next close.", lessons: [], suggestions: [] });
+      this.kvSet("lessonsPending", rows.map((o) => `${o.tradeId}|${o.idx}`));
+    }
+    this.kvSet("rFromMaxEntry", true);
   }
 
   // ---- plumbing --------------------------------------------------------------------------------------------------
@@ -246,9 +270,9 @@ export class Desk extends DurableObject<Env> {
     const [spy, qqq] = await Promise.all(["SPY", "QQQ"].map((s) => kpisFor(m, s, quotes[s]).catch(() => undefined)));
     if (!spy) throw new HttpError(502, "No live market data right now.");
     const mood = moodOf(spy, qqq);
-    if (RISK[req.risk].allowShort === false && req.instruments === "stocks" && (mood === "risk-off" || (spy.vwapDistPct < 0 && spy.emaTrend5mPct < 0)))
+    if (RISK[req.risk].allowShort === false && req.instruments === "stocks" && ((mood === "risk-off" && req.horizon !== "intraday") || (spy.vwapDistPct < 0 && spy.emaTrend5mPct < 0)))
       warnings.push("The market is weak and Low risk can only buy, so this scan will probably end in \"no trade\".");
-    return { warnings, market: `Market mood ${mood}. SPY ${spy.price} (${spy.changePct}% today), ${spy.vwapDistPct >= 0 ? "above" : "below"} VWAP.` };
+    return { warnings, market: `Longer trend ${mood}, today ${sessionOf(spy, qqq)}. SPY ${spy.price} (${spy.changePct}% today), ${spy.vwapDistPct >= 0 ? "above" : "below"} VWAP.` };
   }
 
   /** Operator check: does each key work? Costs nothing (token count, Pushover user validation, IBKR read). */
@@ -404,6 +428,7 @@ export class Desk extends DurableObject<Env> {
       let stage = 0;
       const scan = await scanMarket(m, req, (note) => step(stage++ < 1 ? 0 : 1, note));
       await step(2, `Ranked ${scan.candidates.length} of ${scan.scanned} names by chart and KPIs${scan.tooDear ? ` (${scan.tooDear} cost more than the budget)` : ""}`);
+      if (scan.missed.length) await this.update(id, (t) => this.event(t, "info", `IBKR gave no chart for ${scan.missed.length} name${scan.missed.length > 1 ? "s" : ""}, so this scan left them out: ${scan.missed.slice(0, 12).join(", ")}${scan.missed.length > 12 ? "…" : ""}.`));
       if (!scan.candidates.length) {
         await this.update(id, (t) => {
           t.status = "no_trade";

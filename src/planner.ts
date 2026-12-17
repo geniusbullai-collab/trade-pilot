@@ -210,9 +210,16 @@ export async function attachOption(m: Market, plan: Plan, req: TradeRequest, hol
 /** Problems with the request itself that make a scan unlikely to produce a tradable plan. */
 export function requestWarnings(req: TradeRequest): string[] {
   const out: string[] = [];
-  if (req.instruments !== "options") return out;
   const p = RISK[req.risk];
   const cap = (req.budget * p.lossPctOfBudget) / 100;
+  if (req.instruments !== "options") {
+    // What a trade usually risks here: the loss limit, or the whole budget times a normal stop distance if that is less.
+    const stopPct = req.horizon === "intraday" ? 1.5 : 3;
+    const risked = Math.min(cap, (req.budget * stopPct) / 100);
+    const enough = Math.ceil(8 / Math.min(p.lossPctOfBudget / 100, stopPct / 100) / 50) * 50; // US$2 of fees is a quarter of US$8
+    if (risked < 8) out.push(`Small budget: a typical stop would risk about US$${risked.toFixed(0)}, and fees of about US$2 would take ${Math.round(200 / risked)}% of that, so this scan will often end in "no trade". From about US$${enough} fees usually stay under a quarter of the risk.`);
+    return out;
+  }
   const room = cap / 55; // one contract moves about US$55 per US$1 of stock at 0.55 delta
   if (room < 1) out.push(`This allows a loss of US$${cap.toFixed(0)}, so one contract's stop would sit only about US$${room.toFixed(2)} away on the stock. Options usually need a budget of about US$${Math.ceil(5500 / p.lossPctOfBudget / 100) * 100} at ${p.label} risk.`);
   return out;
